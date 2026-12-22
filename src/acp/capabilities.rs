@@ -6,6 +6,11 @@ pub(super) const PROTOCOL_VERSION: u64 = 1;
 /// What the agent supports, from its `initialize` result.
 #[derive(Debug, Default)]
 pub(super) struct Capabilities {
+    pub preview: bool,
+    pub steering: bool,
+    pub options: bool,
+    pub image: bool,
+    pub embedded: bool,
     load_session: bool,
     resume_session: bool,
     close_session: bool,
@@ -15,6 +20,25 @@ pub(super) struct Capabilities {
 impl Capabilities {
     /// Reads an `initialize` result and rejects other protocol versions.
     /// A field with an unexpected shape means that the agent does not support it.
+    pub(super) fn preview(result: &Value) -> Result<Self> {
+        let session = &result["capabilities"]["session"];
+        anyhow::ensure!(
+            session.is_object(),
+            "ACP v2 agent has no session capability"
+        );
+        Ok(Self {
+            preview: true,
+            steering: true,
+            load_session: false,
+            resume_session: true,
+            close_session: true,
+            system_prompt: session["systemPrompt"].is_object(),
+            options: session["options"].is_object(),
+            image: session["prompt"]["image"].is_object(),
+            embedded: session["prompt"]["embeddedContext"].is_object(),
+        })
+    }
+
     pub(super) fn parse(result: &Value) -> Result<Self> {
         match result.get("protocolVersion") {
             // Agents that omit the version are treated as version 1.
@@ -30,6 +54,11 @@ impl Capabilities {
                 .is_some_and(Value::is_object)
         };
         Ok(Self {
+            preview: false,
+            steering: result["_meta"]["steering"]["supported"] == true,
+            options: session("options"),
+            image: result["agentCapabilities"]["promptCapabilities"]["image"] == true,
+            embedded: result["agentCapabilities"]["promptCapabilities"]["embeddedContext"] == true,
             load_session: result.pointer("/agentCapabilities/loadSession")
                 == Some(&Value::Bool(true)),
             resume_session: session("resume"),

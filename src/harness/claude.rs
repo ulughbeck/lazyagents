@@ -1,14 +1,16 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 
 use anyhow::Result;
 use serde_json::{json, Value};
 
 use crate::config::paths;
+use crate::runtime::any_variable_set;
 
 use super::{
-    any_variable_set, local_skills, owner_directory, AdapterSpec, Authentication, Harness,
-    LaunchContext, LaunchOptions,
+    local_skills, owner_directory, AdapterSpec, Authentication, Harness, LaunchContext,
+    LaunchOptions,
 };
 
 /// Platforms selected with `CLAUDE_CODE_USE_<name>` and `CLAUDE_CODE_SKIP_<name>_AUTH`.
@@ -43,6 +45,10 @@ impl Harness for Claude {
         "claude"
     }
 
+    fn retains_instructions_on_resume(&self) -> bool {
+        true
+    }
+
     fn display_name(&self) -> &'static str {
         "Claude Code"
     }
@@ -51,13 +57,23 @@ impl Harness for Claude {
         "claude"
     }
 
+    fn min_runtime_version(&self) -> Option<&'static str> {
+        Some("2.1.327")
+    }
+
     fn adapter(&self) -> Option<AdapterSpec> {
         Some(AdapterSpec {
             package: "@agentclientprotocol/claude-agent-acp",
+            version: "0.118.0",
             min_version: "0.107.0",
-            next_major: "1.0.0",
+            max_exclusive: "1.0.0",
+            preview_versions: &["0.118.0"],
             binary: "claude-agent-acp",
         })
+    }
+
+    fn needs_builtin_approval(&self) -> bool {
+        true
     }
 
     fn authentication(&self) -> Option<Authentication> {
@@ -71,9 +87,38 @@ impl Harness for Claude {
         })
     }
 
+    fn prepare_session(
+        &self,
+        options: &mut LaunchOptions,
+        _servers: &mut Vec<Value>,
+        resume: Option<&str>,
+    ) -> Result<()> {
+        if let Some(id) = resume {
+            select_transcript_store(&mut options.env, id);
+        }
+        Ok(())
+    }
+
     fn launch_options(&self, context: LaunchContext<'_>) -> Result<LaunchOptions> {
         let skills = local_skills(&paths(context.root).skills)?;
-        let provider = owner_provider_settings();
+        let mut provider = owner_provider_settings();
+        // API credentials do not need the owner's keychain namespace. Keep
+        // transcripts and the CLI's own state in this agent's runtime. Native
+        // sign-in uses Claude's project-scoped store and its original keychain.
+        if provider.has_credentials() || any_variable_set(CREDENTIAL_VARIABLES) {
+            let directory = paths(context.root).runtime.join("claude");
+            fs::create_dir_all(&directory)?;
+            provider
+                .env
+                .insert("CLAUDE_CONFIG_DIR".into(), directory.display().to_string());
+        }
+        // Without this override the adapter launches the SDK's bundled Claude.
+        if !any_variable_set(&["CLAUDE_CODE_EXECUTABLE"]) {
+            provider.env.insert(
+                "CLAUDE_CODE_EXECUTABLE".into(),
+                context.runtime_path.display().to_string(),
+            );
+        }
         let mut options = json!({
             "settingSources": ["project"],
             "skills": skills,
@@ -96,6 +141,24 @@ impl Harness for Claude {
     }
 }
 
+/// Earlier versions stored Claude transcripts in the owner's cwd-scoped
+/// projects directory. Resume in the original store without copying history.
+fn select_transcript_store(env: &mut BTreeMap<String, String>, id: &str) {
+    let Some(directory) = env.get("CLAUDE_CONFIG_DIR") else {
+        return;
+    };
+    let projects = Path::new(directory).join("projects");
+    let private = uuid::Uuid::parse_str(id).is_ok()
+        && fs::read_dir(projects).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.path().join(format!("{id}.jsonl")).is_file())
+        });
+    if !private {
+        env.remove("CLAUDE_CONFIG_DIR");
+    }
+}
+
 /// Provider routing taken from the owner's `settings.json`. User settings are
 /// not loaded, so nothing else from that file reaches the agent.
 #[derive(Debug, Default, PartialEq)]
@@ -114,10 +177,19 @@ impl ProviderSettings {
 }
 
 fn owner_provider_settings() -> ProviderSettings {
-    owner_directory("CLAUDE_CONFIG_DIR", ".claude")
+    let mut provider = owner_directory("CLAUDE_CONFIG_DIR", ".claude")
         .and_then(|directory| fs::read_to_string(directory.join("settings.json")).ok())
         .map(|contents| provider_settings(&contents))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let mut wrapper = crate::runtime::provider_env("claude");
+    if provider.has_credentials()
+        || provider.env.contains_key("ANTHROPIC_BASE_URL")
+        || any_variable_set(CREDENTIAL_VARIABLES)
+    {
+        wrapper.retain(|key, _| !is_provider_variable(key));
+    }
+    provider.env.extend(wrapper);
+    provider
 }
 
 fn provider_settings(contents: &str) -> ProviderSettings {
@@ -166,8 +238,6 @@ fn is_provider_variable(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use tempfile::tempdir;
 
     use super::*;
@@ -183,7 +253,7 @@ mod tests {
         let options = CLAUDE
             .launch_options(LaunchContext {
                 root: root.path(),
-                runtime_path: std::path::Path::new("/runtime/claude"),
+                runtime_path: Path::new("/runtime/claude"),
                 instruction: "You are a writer.",
             })
             .unwrap();

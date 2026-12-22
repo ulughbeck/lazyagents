@@ -107,7 +107,7 @@ impl ConfigOption {
         }
     }
 
-    fn category(&self) -> Option<&str> {
+    pub fn category(&self) -> Option<&str> {
         match self {
             Self::Select(option) => option.category.as_deref(),
             Self::Boolean(option) => option.category.as_deref(),
@@ -127,6 +127,20 @@ impl ConfigOption {
             Self::Select(option) => option.current_label().to_owned(),
             Self::Boolean(option) => ConfigValue::Boolean(option.current_value).to_string(),
         }
+    }
+
+    /// Older Codex adapters exposed fast-mode as a boolean. Never silently
+    /// select a more expensive tier when the saved one is unavailable.
+    fn saved_value(&self, value: &ConfigValue) -> Option<ConfigValue> {
+        let value = match (self, value) {
+            (Self::Select(_), ConfigValue::Boolean(on))
+                if self.category() == Some("speed") && self.id() == "fast-mode" =>
+            {
+                ConfigValue::Select(if *on { "fast" } else { "off" }.into())
+            }
+            _ => value.clone(),
+        };
+        self.accepts(&value).then_some(value)
     }
 
     fn accepts(&self, value: &ConfigValue) -> bool {
@@ -171,7 +185,7 @@ impl Client {
         });
         self.config_options
             .iter()
-            .filter(|option| option.category() == Some("model_config"))
+            .filter(|option| matches!(option.category(), Some("model_config" | "speed")))
             .filter(|option| !excluded.contains(&Some(option.id())))
             .collect()
     }
@@ -184,15 +198,44 @@ impl Client {
             .collect()
     }
 
-    pub async fn set_config_option(&mut self, id: &str, value: ConfigValue) -> Result<()> {
-        let mut params = json!({"sessionId": self.session_id, "configId": id});
-        match &value {
-            ConfigValue::Boolean(value) => {
-                params["type"] = "boolean".into();
-                params["value"] = (*value).into();
-            }
-            ConfigValue::Select(value) => params["value"] = value.as_str().into(),
+    fn setting(&self, id: &str, value: &ConfigValue) -> Value {
+        let mut entry = json!({"configId":id,"value":value});
+        match value {
+            ConfigValue::Boolean(_) => entry["type"] = "boolean".into(),
+            ConfigValue::Select(_) if self.capabilities.preview => entry["type"] = "id".into(),
+            _ => {}
         }
+        entry
+    }
+
+    pub(super) fn initial_settings(&self, config: &crate::config::AgentConfig) -> Vec<Value> {
+        let extras = self.model_config_options();
+        self.config_options
+            .iter()
+            .filter_map(|option| {
+                let id = option.id();
+                let is = |kind| self.select_config_option(kind).is_some_and(|o| o.id == id);
+                let value = if is(ConfigKind::Model) {
+                    ConfigValue::Select(config.model.clone()?)
+                } else if is(ConfigKind::Thinking) {
+                    ConfigValue::Select(config.thinking.clone()?)
+                } else if extras.iter().any(|extra| extra.id() == id) {
+                    config.model_config.get(id)?.clone()
+                } else {
+                    return None;
+                };
+                // A preceding model choice may change which values are valid. The
+                // setup response is authoritative and chat reconciles the result.
+                option
+                    .saved_value(&value)
+                    .map(|value| self.setting(id, &value))
+            })
+            .collect()
+    }
+
+    pub async fn set_config_option(&mut self, id: &str, value: ConfigValue) -> Result<()> {
+        let mut params = self.setting(id, &value);
+        params["sessionId"] = self.session_id.clone().into();
         let response = self
             .request("session/set_config_option", params)
             .await
@@ -235,11 +278,11 @@ impl Client {
         else {
             return Ok(false);
         };
-        if !option.accepts(value) {
+        let Some(value) = option.saved_value(value) else {
             return Ok(false);
-        }
-        if &option.value() != value {
-            self.set_config_option(id, value.clone()).await?;
+        };
+        if option.value() != value {
+            self.set_config_option(id, value).await?;
         }
         Ok(true)
     }
@@ -278,6 +321,7 @@ enum RawOption {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawSelect {
+    #[serde(alias = "configId")]
     id: String,
     name: Option<String>,
     category: Option<String>,
@@ -288,6 +332,7 @@ struct RawSelect {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawBoolean {
+    #[serde(alias = "configId")]
     id: String,
     name: Option<String>,
     category: Option<String>,
@@ -397,6 +442,20 @@ mod tests {
         assert_eq!(parsed[1].value(), ConfigValue::Boolean(true));
         assert_eq!(parsed[1].current_label(), "on");
         assert!(!parsed[1].accepts(&ConfigValue::Select("true".into())));
+    }
+
+    #[test]
+    fn legacy_fast_mode_maps_only_to_advertised_tiers() {
+        let speed = parse_config_option(&json!({
+            "type":"select", "category":"speed", "configId":"fast-mode", "currentValue":"off",
+            "options":[{"value":"off"},{"value":"ultrafast"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            speed.saved_value(&ConfigValue::Boolean(false)),
+            Some(ConfigValue::Select("off".into()))
+        );
+        assert_eq!(speed.saved_value(&ConfigValue::Boolean(true)), None);
     }
 
     #[test]

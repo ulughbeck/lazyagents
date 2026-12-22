@@ -1,11 +1,13 @@
+use crate::terminal::interactive;
 use std::collections::HashMap;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::Result;
 use unicode_width::UnicodeWidthChar;
 
-use super::input::DARK_GRAY;
+use super::input::{TurnView, DARK_GRAY};
 use crate::acp::{
     CompactionEnd, ElicitationOutcome, Notice, PermissionOption, PermissionRequest, Severity,
     StreamEvent, ToolStatus,
@@ -60,10 +62,10 @@ pub(crate) fn print_line(terminal: bool, line: &Line) {
 pub(crate) struct TurnDisplay {
     terminal: bool,
     reasoning_open: bool,
-    reasoning: crate::markdown::StreamBuffer,
-    waiting: Option<indicatif::ProgressBar>,
+    reasoning: Option<crate::markdown::StreamBuffer>,
+    pub(super) view: Arc<Mutex<TurnView>>,
     waiting_since: Instant,
-    assistant: crate::markdown::StreamBuffer,
+    assistant: Option<crate::markdown::StreamBuffer>,
     assistant_started: bool,
     tools: HashMap<String, ToolView>,
     replay: bool,
@@ -74,10 +76,10 @@ impl TurnDisplay {
         Self {
             terminal: interactive(),
             reasoning_open: false,
-            reasoning: crate::markdown::StreamBuffer::default(),
-            waiting: None,
+            reasoning: None,
+            view: Arc::default(),
             waiting_since: Instant::now(),
-            assistant: crate::markdown::StreamBuffer::default(),
+            assistant: None,
             assistant_started: false,
             tools: HashMap::new(),
             replay: false,
@@ -123,8 +125,10 @@ impl TurnDisplay {
     }
 
     pub(crate) fn notice(&mut self, notice: &Notice) -> Result<()> {
+        self.view.lock().expect("turn view lock").hide()?;
         self.show_line(&notice_line(notice));
         io::stdout().flush()?;
+        self.view.lock().expect("turn view lock").redraw()?;
         Ok(())
     }
 
@@ -137,22 +141,36 @@ impl TurnDisplay {
     }
 
     pub(crate) fn handle(&mut self, event: StreamEvent) -> Result<()> {
+        // Buffered Markdown can generate many updates with no visible output.
+        // Leave the active editor in place until there's something to print.
+        if !matches!(event, StreamEvent::Assistant(_) | StreamEvent::Reasoning(_)) {
+            self.view.lock().expect("turn view lock").hide()?;
+        }
         match event {
             StreamEvent::Assistant(text) => {
-                self.flush_reasoning();
-                if self.terminal {
-                    let complete = self.assistant.push(&text, true);
-                    if complete.is_empty() {
-                        self.start_waiting();
-                    }
-                    self.print_assistant(&complete);
+                let complete = if self.terminal {
+                    self.assistant.get_or_insert_default().push(&text, true)
                 } else {
-                    self.print_assistant(&crate::markdown::sanitize(&text));
+                    crate::markdown::sanitize(&text)
+                };
+                if complete.is_empty() && self.reasoning.is_none() {
+                    self.start_waiting();
+                    return Ok(());
                 }
+                self.view.lock().expect("turn view lock").hide()?;
+                self.flush_reasoning();
+                if complete.is_empty() {
+                    self.start_waiting();
+                }
+                self.print_assistant(&complete);
             }
             StreamEvent::Reasoning(text) => {
+                let complete = self.reasoning.get_or_insert_default().push(&text, false);
+                if complete.is_empty() && self.assistant.is_none() {
+                    return Ok(());
+                }
+                self.view.lock().expect("turn view lock").hide()?;
                 self.flush_assistant();
-                let complete = self.reasoning.push(&text, false);
                 self.print_reasoning(&complete);
             }
             StreamEvent::Tool {
@@ -166,29 +184,29 @@ impl TurnDisplay {
                 self.stop_waiting();
                 self.flush_reasoning();
                 self.flush_assistant();
-                let first = !self.tools.contains_key(&call_id);
-                let title = if title == "Tool call" {
-                    self.tools
-                        .get(&call_id)
-                        .map(|tool| tool.title.clone())
-                        .unwrap_or(title)
-                } else {
-                    title
+                // Incremental tool updates can omit the original title.
+                let (tool, first) = match self.tools.entry(call_id) {
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        let tool = entry.into_mut();
+                        if title != "Tool call" {
+                            tool.title = title;
+                        }
+                        (tool, false)
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => (
+                        entry.insert(ToolView {
+                            title,
+                            status: None,
+                            input: None,
+                            kind: None,
+                            output: None,
+                            started: Instant::now(),
+                            completed_displayed: false,
+                            output_displayed: false,
+                        }),
+                        true,
+                    ),
                 };
-                let tool = self
-                    .tools
-                    .entry(call_id.clone())
-                    .or_insert_with(|| ToolView {
-                        title: title.clone(),
-                        status: None,
-                        input: None,
-                        kind: None,
-                        output: None,
-                        started: Instant::now(),
-                        completed_displayed: false,
-                        output_displayed: false,
-                    });
-                tool.title.clone_from(&title);
                 if status == Some(ToolStatus::InProgress) && tool.status != status {
                     tool.started = Instant::now();
                 }
@@ -206,7 +224,7 @@ impl TurnDisplay {
                 }
                 if matches!(
                     tool.status,
-                    Some(ToolStatus::Completed | ToolStatus::Failed)
+                    Some(ToolStatus::Completed | ToolStatus::Failed | ToolStatus::Cancelled)
                 ) && !tool.completed_displayed
                 {
                     render_tool(self.terminal, &title, tool.status, tool.output.as_ref());
@@ -246,18 +264,25 @@ impl TurnDisplay {
             StreamEvent::SystemError(_) => {}
         }
         io::stdout().flush()?;
+        self.view.lock().expect("turn view lock").redraw()?;
         Ok(())
     }
 
     pub(crate) fn start_waiting(&mut self) {
-        if self.terminal && !self.replay && !self.assistant_started && self.waiting.is_none() {
+        let mut view = self.view.lock().expect("turn view lock");
+        if self.terminal
+            && !self.replay
+            && !self.assistant_started
+            && view.waiting.is_none()
+            && !view.editing()
+        {
             let mut active = self
                 .tools
                 .iter()
                 .filter(|(_, tool)| {
                     !matches!(
                         tool.status,
-                        Some(ToolStatus::Completed | ToolStatus::Failed)
+                        Some(ToolStatus::Completed | ToolStatus::Failed | ToolStatus::Cancelled)
                     )
                 })
                 .collect::<Vec<_>>();
@@ -279,10 +304,14 @@ impl TurnDisplay {
             let _ = io::stdout().flush();
             let spinner = crate::progress::start(message);
             let template = if active.is_empty() {
-                "\x1b[38;5;250m{spinner} {msg} for {elapsed_short} ...\x1b[0m"
+                "{spinner} {msg} for {elapsed_short} ..."
             } else {
-                "\x1b[38;5;250m○ {msg} · {elapsed_short}\x1b[0m"
+                "○ {msg} · {elapsed_short}"
             };
+            let template = format!(
+                "\x1b[{}m{template}\x1b[0m",
+                crate::terminal::color(LIGHT_GRAY)
+            );
             spinner.set_elapsed(
                 active
                     .iter()
@@ -292,7 +321,7 @@ impl TurnDisplay {
                     .elapsed(),
             );
             spinner.set_style(
-                indicatif::ProgressStyle::with_template(template)
+                indicatif::ProgressStyle::with_template(&template)
                     .expect("the static spinner template must be valid")
                     .with_key(
                         "elapsed_short",
@@ -308,14 +337,12 @@ impl TurnDisplay {
                         },
                     ),
             );
-            self.waiting = Some(spinner);
+            view.waiting = Some(spinner);
         }
     }
 
     fn stop_waiting(&mut self) {
-        if let Some(spinner) = self.waiting.take() {
-            spinner.finish_and_clear();
-        }
+        self.view.lock().expect("turn view lock").stop_waiting();
     }
 
     fn print_reasoning(&mut self, text: &str) {
@@ -337,8 +364,9 @@ impl TurnDisplay {
     }
 
     fn flush_reasoning(&mut self) {
-        let text = self.reasoning.finish(false);
-        self.print_reasoning(&text);
+        if let Some(mut buffer) = self.reasoning.take() {
+            self.print_reasoning(&buffer.finish(false));
+        }
         if self.reasoning_open {
             print_colored(self.terminal, DARK_GRAY, "\n");
             self.reasoning_open = false;
@@ -352,8 +380,9 @@ impl TurnDisplay {
     }
 
     fn flush_assistant(&mut self) {
-        let text = self.assistant.finish(self.terminal);
-        self.print_assistant(&text);
+        if let Some(mut buffer) = self.assistant.take() {
+            self.print_assistant(&buffer.finish(self.terminal));
+        }
         self.assistant_started = false;
     }
 
@@ -363,6 +392,7 @@ impl TurnDisplay {
         }
         self.stop_waiting();
         self.assistant_started = true;
+        self.view.lock().expect("turn view lock").partial_line = !text.ends_with('\n');
         self.waiting_since = Instant::now();
         if self.replay && !self.terminal {
             eprint!("{text}");
@@ -409,14 +439,10 @@ fn merge_value(target: &mut serde_json::Value, update: serde_json::Value) {
     }
 }
 
-pub(crate) fn interactive() -> bool {
-    io::stdin().is_terminal() && io::stdout().is_terminal()
-}
-
 pub(crate) fn print_colored(terminal: bool, color: &str, text: &str) {
     let text = crate::markdown::sanitize(text);
     if terminal {
-        print!("\x1b[{color}m{text}\x1b[0m");
+        print!("\x1b[{}m{text}\x1b[0m", crate::terminal::color(color));
     } else {
         eprint!("{text}");
     }
@@ -523,12 +549,26 @@ fn render_tool(
 ) {
     let (symbol, color) = match status {
         Some(ToolStatus::Failed) => ("✗ ", "31"),
+        Some(ToolStatus::Cancelled) => ("⊘ ", LIGHT_GRAY),
         Some(ToolStatus::Completed) => ("✓ ", "32"),
         _ => ("○ ", LIGHT_GRAY),
     };
     print_colored(terminal, color, symbol);
     let title = compact_line(title, display_width());
-    print_colored(terminal, LIGHT_GRAY, &format!("{title}\n"));
+    if terminal {
+        let (label, dest) = title.split_once(": ").unwrap_or(("", &title));
+        let linked = if label.is_empty() {
+            crate::terminal::links::auto(&title)
+        } else {
+            format!("{label}: {}", crate::terminal::links::link(dest, dest))
+        };
+        print!(
+            "\x1b[{}m{linked}\n\x1b[0m",
+            crate::terminal::color(LIGHT_GRAY)
+        );
+    } else {
+        print_colored(false, LIGHT_GRAY, &format!("{title}\n"));
+    }
     if let Some(output) = output.filter(|output| !output.is_null()) {
         print_preview(terminal, &display_value(output));
     }
@@ -658,6 +698,14 @@ pub(crate) fn render_history(entries: Vec<SessionEntry>) -> Result<()> {
                 display.handle(event)?;
             }
             SessionEntry::TurnEnd => display.finish(),
+            SessionEntry::Harness { name } => {
+                display.finish();
+                print_colored(
+                    display.terminal,
+                    LIGHT_GRAY,
+                    &format!("— {} —\n", compact_line(&name, 32)),
+                );
+            }
             SessionEntry::Error { message, .. } => {
                 display.finish();
                 print_colored(display.terminal, "31", &format!("✗ {message}\n"));
@@ -671,7 +719,11 @@ pub(crate) fn render_history(entries: Vec<SessionEntry>) -> Result<()> {
 fn render_historical_user_prompt(prompt: &str) {
     let prompt = crate::markdown::sanitize(prompt);
     if interactive() {
-        println!("\x1b[0;97m| \x1b[0;1;97m{prompt}\x1b[0m");
+        println!(
+            "\x1b[{}m| \x1b[{}m{prompt}\x1b[0m",
+            crate::terminal::color("0;97"),
+            crate::terminal::color("0;1;97")
+        );
     } else {
         eprintln!("| {prompt}");
     }

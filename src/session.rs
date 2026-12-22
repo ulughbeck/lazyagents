@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -12,7 +12,18 @@ use uuid::Uuid;
 use crate::acp::{PermissionRequest, StreamEvent, ToolStatus};
 use crate::config::AgentConfig;
 
+mod conversation;
+mod index;
+mod transcript;
+pub use conversation::{Continuation, Conversation};
+
+use index::Index;
+
+/// Longest local session name, in characters.
+const TITLE_CHARS: usize = 200;
+
 pub struct SessionLog {
+    path: PathBuf,
     writer: BufWriter<File>,
 }
 
@@ -39,6 +50,10 @@ pub enum SessionEntry {
         event: StreamEvent,
     },
     TurnEnd,
+    /// Display-only marker between conversation segments from different harnesses.
+    Harness {
+        name: String,
+    },
     Error {
         message: String,
         #[serde(default)]
@@ -48,82 +63,51 @@ pub enum SessionEntry {
     },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SessionSummary {
     pub id: String,
     pub harness: String,
+    harnesses: Vec<String>,
     pub last_message: String,
     pub last_message_at: Option<DateTime<Utc>>,
+    /// The saved name or the first title supplied by a harness.
+    pub title: Option<String>,
+}
+
+impl SessionSummary {
+    /// Whether every word of `query` appears in the name, preview, ID or harness.
+    ///
+    /// Case is ignored. An empty query matches every session.
+    pub fn matches(&self, query: &str) -> bool {
+        let text = [
+            self.title.as_deref().unwrap_or_default(),
+            &self.last_message,
+            &self.id,
+            &self.harnesses.join(" "),
+        ]
+        .join("\n")
+        .to_lowercase();
+        query
+            .split_whitespace()
+            .all(|word| text.contains(&word.to_lowercase()))
+    }
+}
+
+fn title_for(titles: &std::collections::BTreeMap<String, String>, id: &str) -> Option<String> {
+    titles
+        .get(id)
+        .or_else(|| titles.get(id.split_once(':')?.1))
+        .cloned()
 }
 
 impl SessionLog {
+    /// Sessions that have at least one message, most recent first.
     pub fn list(directory: &Path) -> Result<Vec<SessionSummary>> {
-        let mut sessions = HashMap::<String, SessionSummary>::new();
-        for path in log_paths(directory)?.into_iter().rev() {
-            let result = (|| -> Result<()> {
-                let mut records = Records::open(&path)?;
-                let Some(header) = records.next_value()? else {
-                    return Ok(());
-                };
-                let id = header
-                    .get("acp_session_id")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                    .context("session header has no ACP ID")?;
-                if sessions.contains_key(id) {
-                    return Ok(());
-                }
-                let mut assistant_open = false;
-                while let Some(value) = records.next_value()? {
-                    let kind = value.get("type").and_then(Value::as_str);
-                    let assistant = kind == Some("stream")
-                        && value.pointer("/event/event").and_then(Value::as_str)
-                            == Some("assistant");
-                    let content = if assistant {
-                        value.pointer("/event/data").and_then(Value::as_str)
-                    } else if kind == Some("message") {
-                        value.get("content").and_then(Value::as_str)
-                    } else {
-                        None
-                    };
-                    if let Some(content) = content.filter(|content| !content.is_empty()) {
-                        let session =
-                            sessions
-                                .entry(id.to_owned())
-                                .or_insert_with(|| SessionSummary {
-                                    id: id.to_owned(),
-                                    harness: header
-                                        .get("harness")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default()
-                                        .to_owned(),
-                                    last_message: String::new(),
-                                    last_message_at: None,
-                                });
-                        if !assistant || !assistant_open {
-                            session.last_message.clear();
-                        }
-                        // The picker needs only a short preview, even for very large messages.
-                        let remaining =
-                            240usize.saturating_sub(session.last_message.chars().count());
-                        session.last_message.extend(content.chars().take(remaining));
-                        session.last_message_at = value
-                            .get("created_at")
-                            .and_then(Value::as_str)
-                            .and_then(|date| date.parse().ok());
-                    }
-                    assistant_open = assistant;
-                }
-                Ok(())
-            })();
-            if let Err(error) = result {
-                eprintln!(
-                    "warning: could not read session {}: {error:#}",
-                    path.display()
-                );
-            }
+        let mut sessions = Index::load(directory)?.sessions();
+        let titles = index::titles(directory);
+        for session in &mut sessions {
+            session.title = title_for(&titles, &session.id);
         }
-        let mut sessions: Vec<_> = sessions.into_values().collect();
         sessions.sort_by(|left, right| {
             right
                 .last_message_at
@@ -133,35 +117,53 @@ impl SessionLog {
         Ok(sessions)
     }
 
+    /// Looks up one session without reading any unchanged log.
+    ///
+    /// Unlike [`Self::list`], this also finds a session that has a log but no message yet.
+    pub fn find(directory: &Path, id: &str) -> Result<Option<SessionSummary>> {
+        let index = Index::load(directory)?;
+        let Some(mut session) = index.find(index.resolve(id)?) else {
+            return Ok(None);
+        };
+        session.title = title_for(&index::titles(directory), &session.id);
+        Ok(Some(session))
+    }
+
+    pub fn title(directory: &Path, id: &str) -> Option<String> {
+        title_for(&index::titles(directory), id)
+    }
+
+    pub fn suggest_title(directory: &Path, id: &str, title: &str) -> Result<()> {
+        anyhow::ensure!(!id.is_empty(), "conversation has no ID");
+        let name = crate::markdown::sanitize(title)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if name.is_empty() {
+            return Ok(());
+        }
+        index::suggest_title(directory, id, name.chars().take(TITLE_CHARS).collect())
+    }
+
     pub fn prompt_history(directory: &Path) -> Result<Vec<String>> {
+        let index = Index::load(directory)?;
         let mut history = VecDeque::new();
         // UUID v7 file names sort by creation time. Read recent files first.
-        for path in log_paths(directory)?.into_iter().rev() {
-            let mut recent = VecDeque::new();
-            let Ok(mut records) = Records::open(&path) else {
+        for (name, entry) in index.logs.iter().rev() {
+            // One extra prompt covers a repeat across two logs, which is dropped below.
+            let wanted = index::HISTORY_LIMIT - history.len() + 1;
+            let offsets = &entry.prompts[entry.prompts.len().saturating_sub(wanted)..];
+            if offsets.is_empty() {
                 continue;
-            };
-            while let Ok(Some(value)) = records.next_value() {
-                if value.get("type").and_then(Value::as_str) != Some("message")
-                    || value.get("role").and_then(Value::as_str) != Some("user")
-                {
-                    continue;
-                }
-                if let Some(content) = value.get("content").and_then(Value::as_str) {
-                    if recent.back().is_some_and(|last| last == content) {
-                        continue;
-                    }
-                    if recent.len() == 1000 {
-                        recent.pop_front();
-                    }
-                    recent.push_back(content.to_owned());
-                }
             }
-            for prompt in recent.into_iter().rev() {
+            for prompt in index::read_prompts(&directory.join(name), offsets)
+                .into_iter()
+                .rev()
+            {
                 if history.front() != Some(&prompt) {
                     history.push_front(prompt);
                 }
-                if history.len() == 1000 {
+                if history.len() == index::HISTORY_LIMIT {
                     return Ok(history.into_iter().collect());
                 }
             }
@@ -169,16 +171,26 @@ impl SessionLog {
         Ok(history.into_iter().collect())
     }
 
-    pub fn messages(directory: &Path, acp_session_id: &str) -> Result<Vec<SessionEntry>> {
+    pub fn messages(directory: &Path, id: &str) -> Result<Vec<SessionEntry>> {
         let mut entries = Vec::new();
-        for path in log_paths(directory)? {
-            let mut records = Records::open(&path)?;
-            let Some(header) = records.next_value()? else {
-                continue;
-            };
-            if header.get("acp_session_id").and_then(Value::as_str) != Some(acp_session_id) {
-                continue;
+        // The index knows which logs belong to the session. No other log is opened.
+        let index = Index::load(directory)?;
+        let segments = index.segments(index.resolve(id)?);
+        let mixed = segments
+            .windows(2)
+            .any(|pair| pair[0].1.harness != pair[1].1.harness);
+        let mut last_harness = "";
+        for (name, log) in segments {
+            if mixed && log.harness != last_harness && !log.last_message.is_empty() {
+                entries.push(SessionEntry::Harness {
+                    name: log.harness.clone(),
+                });
+                last_harness = &log.harness;
             }
+            let path = directory.join(name);
+            let mut records = Records::open(&path)?;
+            // Skip the header.
+            records.next_value()?;
             while let Some(value) = records.next_value()? {
                 if let Some(entry) = decode_entry(value).with_context(|| {
                     format!(
@@ -194,21 +206,35 @@ impl SessionLog {
         Ok(entries)
     }
 
-    pub fn create(directory: &Path, config: &AgentConfig, acp_session_id: &str) -> Result<Self> {
-        fs::create_dir_all(directory)?;
-        let id = Uuid::now_v7();
-        let path = directory.join(format!("{id}.jsonl"));
-        let mut log = Self {
-            writer: BufWriter::new(
-                File::create_new(&path)
-                    .with_context(|| format!("could not create {}", path.display()))?,
-            ),
-        };
-        log.write(json!({
-            "type": "session", "id": id.to_string(), "acp_session_id": acp_session_id,
-            "created_at": Utc::now(), "agent": config.name, "harness": config.harness
-        }))?;
-        Ok(log)
+    #[cfg(test)]
+    fn create(directory: &Path, config: &AgentConfig, id: &str) -> Result<Self> {
+        let mut conversation = Conversation::new();
+        conversation.id = id.into();
+        conversation.create_log(directory, config, id, None)
+    }
+
+    /// Used only when saving the harness selection failed before any turn.
+    pub fn discard_new_segment(self) -> Result<()> {
+        fs::remove_file(self.path).context("could not roll back the harness selection")
+    }
+
+    pub fn begin_turn(&mut self, handoff: Option<(usize, usize)>, deferred: bool) -> Result<()> {
+        let mut record = json!({"type":"turn_start"});
+        if deferred {
+            record["deferred"] = true.into();
+        }
+        if let Some((turns, bytes)) = handoff {
+            record["handoff"] = json!({"turns": turns,"bytes":bytes,"status":"pending"});
+        }
+        self.write(record)
+    }
+
+    pub fn end_turn(&mut self, accepted: bool) -> Result<()> {
+        self.write(json!({"type":"turn_end","accepted":accepted,"created_at":Utc::now()}))
+    }
+
+    pub fn record_settings(&mut self, settings: &crate::config::ModelSettings) -> Result<()> {
+        self.write(json!({"type":"model_settings","settings":settings}))
     }
 
     pub fn append(&mut self, entry: &SessionEntry) -> Result<()> {
@@ -216,7 +242,7 @@ impl SessionLog {
         struct Record<'a> {
             #[serde(flatten)]
             entry: &'a SessionEntry,
-            created_at: chrono::DateTime<Utc>,
+            created_at: DateTime<Utc>,
         }
         self.write(Record {
             entry,
@@ -236,7 +262,7 @@ impl SessionLog {
         struct Record<'a> {
             r#type: &'static str,
             event: &'a StreamEvent,
-            created_at: chrono::DateTime<Utc>,
+            created_at: DateTime<Utc>,
         }
         self.write(Record {
             r#type: "stream",
@@ -251,21 +277,6 @@ impl SessionLog {
         self.writer.flush()?;
         Ok(())
     }
-}
-
-fn log_paths(directory: &Path) -> Result<Vec<PathBuf>> {
-    let mut logs = match fs::read_dir(directory) {
-        Ok(entries) => entries
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<std::io::Result<Vec<_>>>()?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Vec::new());
-        }
-        Err(error) => return Err(error.into()),
-    };
-    logs.retain(|path| path.extension().and_then(|value| value.to_str()) == Some("jsonl"));
-    logs.sort();
-    Ok(logs)
 }
 
 /// Reads one record at a time and tolerates an interrupted final write.
@@ -394,7 +405,7 @@ mod tests {
         ] { fs::write(directory.path().join(name), content).unwrap(); }
         let sessions = SessionLog::list(directory.path()).unwrap();
         assert_eq!(sessions.len(), 2);
-        assert_eq!(sessions[0].id, "same");
+        assert_eq!(sessions[0].id, "codex:same");
         assert_eq!(sessions[0].last_message, "Latest answer");
         assert_eq!(
             sessions[0].last_message_at.unwrap().to_rfc3339(),
@@ -674,5 +685,368 @@ mod tests {
 
         let entries = SessionLog::messages(directory.path(), "same").unwrap();
         assert_eq!(entries.len(), 1);
+    }
+
+    fn write_log(directory: &Path, name: &str, lines: &[Value]) {
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        fs::write(directory.join(name), text).unwrap();
+    }
+
+    fn user(content: &str, created_at: &str) -> Value {
+        json!({"type": "message", "role": "user", "content": content, "created_at": created_at})
+    }
+
+    #[test]
+    fn unchanged_logs_are_answered_from_the_index() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("01.jsonl");
+        write_log(
+            directory.path(),
+            "01.jsonl",
+            &[
+                json!({"acp_session_id": "same", "harness": "codex"}),
+                user("First", "2026-09-01T10:00:00Z"),
+            ],
+        );
+        assert_eq!(
+            SessionLog::list(directory.path()).unwrap()[0].last_message,
+            "First"
+        );
+        assert_eq!(
+            SessionLog::prompt_history(directory.path()).unwrap(),
+            ["First"]
+        );
+
+        // Same size, date and file, but another text: only a new scan would notice it.
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let text = fs::read_to_string(&path).unwrap().replace("First", "Other");
+        let mut file = File::options().write(true).open(&path).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        let session = SessionLog::find(directory.path(), "same").unwrap().unwrap();
+        assert_eq!(session.last_message, "First");
+        assert_eq!(session.harness, "codex");
+
+        // Same inode and length, different modification time: rescan from byte zero.
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified + std::time::Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(
+            SessionLog::list(directory.path()).unwrap()[0].last_message,
+            "Other"
+        );
+
+        // The index is disposable. Without it the logs are read again.
+        fs::remove_file(directory.path().join("index.json")).unwrap();
+        assert_eq!(
+            SessionLog::list(directory.path()).unwrap()[0].last_message,
+            "Other"
+        );
+        fs::write(directory.path().join("index.json"), "damaged").unwrap();
+        assert_eq!(
+            SessionLog::prompt_history(directory.path()).unwrap(),
+            ["Other"]
+        );
+    }
+
+    #[test]
+    fn a_growing_log_is_read_from_where_the_last_scan_stopped() {
+        let directory = tempdir().unwrap();
+        let config = AgentConfig::new("Test", "test", "Test", "fake");
+        let mut log = SessionLog::create(directory.path(), &config, "live").unwrap();
+        assert!(SessionLog::list(directory.path()).unwrap().is_empty());
+        log.message(Role::User, "One").unwrap();
+        log.stream(&StreamEvent::Assistant("Ans".into())).unwrap();
+        assert_eq!(
+            SessionLog::list(directory.path()).unwrap()[0].last_message,
+            "Ans"
+        );
+        // The next chunk continues the answer that the previous scan left open.
+        log.stream(&StreamEvent::Assistant("wer".into())).unwrap();
+        assert_eq!(
+            SessionLog::list(directory.path()).unwrap()[0].last_message,
+            "Answer"
+        );
+        log.message(Role::User, "Two").unwrap();
+        log.message(Role::User, "Two").unwrap();
+        let sessions = SessionLog::list(directory.path()).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].last_message, "Two");
+        assert_eq!(sessions[0].harness, "fake");
+        assert_eq!(
+            SessionLog::prompt_history(directory.path()).unwrap(),
+            ["One", "Two"]
+        );
+        assert_eq!(
+            SessionLog::messages(directory.path(), "live")
+                .unwrap()
+                .len(),
+            5
+        );
+    }
+
+    #[test]
+    fn a_rewritten_or_removed_log_is_read_again() {
+        let directory = tempdir().unwrap();
+        write_log(
+            directory.path(),
+            "01.jsonl",
+            &[
+                json!({"acp_session_id": "first"}),
+                user("A long first prompt", "2026-09-01T10:00:00Z"),
+            ],
+        );
+        write_log(
+            directory.path(),
+            "02.jsonl",
+            &[
+                json!({"acp_session_id": "second"}),
+                user("Second", "2026-09-02T10:00:00Z"),
+            ],
+        );
+        assert_eq!(SessionLog::list(directory.path()).unwrap().len(), 2);
+
+        write_log(
+            directory.path(),
+            "01.jsonl",
+            &[
+                json!({"acp_session_id": "new"}),
+                user("Short", "2026-09-03T10:00:00Z"),
+            ],
+        );
+        fs::remove_file(directory.path().join("02.jsonl")).unwrap();
+        let sessions = SessionLog::list(directory.path()).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "new");
+        assert!(SessionLog::find(directory.path(), "second")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            SessionLog::prompt_history(directory.path()).unwrap(),
+            ["Short"]
+        );
+    }
+
+    #[test]
+    fn a_record_that_is_still_being_written_is_read_once_complete() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("01.jsonl");
+        fs::write(&path, "{\"acp_session_id\":\"sa").unwrap();
+        assert!(SessionLog::find(directory.path(), "same")
+            .unwrap()
+            .is_none());
+        let mut file = File::options().append(true).open(&path).unwrap();
+        file.write_all(b"me\"}\n{\"type\":\"message\",\"role\":\"user\",\"content\":\"Hel")
+            .unwrap();
+        assert_eq!(
+            SessionLog::find(directory.path(), "same")
+                .unwrap()
+                .unwrap()
+                .last_message,
+            ""
+        );
+        file.write_all(b"lo\"}\n").unwrap();
+        assert_eq!(
+            SessionLog::list(directory.path()).unwrap()[0].last_message,
+            "Hello"
+        );
+        assert_eq!(
+            SessionLog::prompt_history(directory.path()).unwrap(),
+            ["Hello"]
+        );
+    }
+
+    #[test]
+    fn a_damaged_header_or_record_does_not_hide_other_sessions() {
+        let directory = tempdir().unwrap();
+        fs::write(directory.path().join("01.jsonl"), "not json\n").unwrap();
+        fs::write(directory.path().join("02.jsonl"), [0xff, 0xfe, b'\n']).unwrap();
+        fs::write(
+            directory.path().join("03.jsonl"),
+            concat!(
+                "{\"acp_session_id\":\"wanted\"}\n",
+                "{\"type\":\"message\",\"role\":\"user\",\"content\":\"Before\"}\n",
+                "damaged\n",
+                "{\"type\":\"message\",\"role\":\"user\",\"content\":\"After\"}\n"
+            ),
+        )
+        .unwrap();
+        write_log(
+            directory.path(),
+            "04.jsonl",
+            &[
+                json!({"acp_session_id": "good"}),
+                user("Hi", "2026-09-01T10:00:00Z"),
+            ],
+        );
+        assert_eq!(
+            SessionLog::messages(directory.path(), "good")
+                .unwrap()
+                .len(),
+            1
+        );
+        let sessions = SessionLog::list(directory.path()).unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].id, "good");
+        // The summary skips the damaged record. Reading the session itself still reports it.
+        assert_eq!(sessions[1].last_message, "After");
+        assert!(SessionLog::messages(directory.path(), "wanted").is_err());
+        assert_eq!(
+            SessionLog::prompt_history(directory.path()).unwrap(),
+            ["Before", "After", "Hi"]
+        );
+    }
+
+    #[test]
+    fn a_session_can_be_named_before_its_first_prompt() {
+        let parent = tempdir().unwrap();
+        // Not even the directory exists yet.
+        let directory = parent.path().join("sessions");
+        SessionLog::suggest_title(&directory, "early", "  My\n plan\t ").unwrap();
+        assert!(SessionLog::find(&directory, "early").unwrap().is_none());
+        assert!(SessionLog::list(&directory).unwrap().is_empty());
+
+        let config = AgentConfig::new("Test", "test", "Test", "fake");
+        let mut log = SessionLog::create(&directory, &config, "early").unwrap();
+        let session = SessionLog::find(&directory, "early").unwrap().unwrap();
+        assert_eq!(session.title.as_deref(), Some("My plan"));
+        assert_eq!(session.last_message, "");
+        assert!(SessionLog::list(&directory).unwrap().is_empty());
+
+        log.message(Role::User, "Hello").unwrap();
+        let sessions = SessionLog::list(&directory).unwrap();
+        assert_eq!(sessions[0].title.as_deref(), Some("My plan"));
+        // The name is not a session record and never reaches the transcript.
+        assert_eq!(SessionLog::messages(&directory, "early").unwrap().len(), 1);
+
+        SessionLog::suggest_title(&directory, "early", "Later suggestion").unwrap();
+        // Names survive the loss of the index.
+        fs::remove_file(directory.join("index.json")).unwrap();
+        assert_eq!(
+            SessionLog::list(&directory).unwrap()[0].title.as_deref(),
+            Some("My plan")
+        );
+        SessionLog::suggest_title(&directory, "early", " ").unwrap();
+        assert_eq!(
+            SessionLog::title(&directory, "early").as_deref(),
+            Some("My plan")
+        );
+        assert!(SessionLog::suggest_title(&directory, "", "Name").is_err());
+    }
+
+    #[test]
+    fn concurrent_title_suggestions_keep_the_first_name_for_each_session() {
+        let directory = tempdir().unwrap();
+        for index in 0..8 {
+            write_log(
+                directory.path(),
+                &format!("{index:02}.jsonl"),
+                &[
+                    json!({"acp_session_id": format!("session-{index}")}),
+                    user("Hi", "2026-09-01T10:00:00Z"),
+                ],
+            );
+        }
+        std::thread::scope(|scope| {
+            for index in 0..8 {
+                let directory = directory.path();
+                scope.spawn(move || {
+                    for round in 0..20 {
+                        let id = format!("session-{index}");
+                        SessionLog::suggest_title(directory, &id, &format!("Name {index} {round}"))
+                            .unwrap();
+                        assert_eq!(SessionLog::list(directory).unwrap().len(), 8);
+                    }
+                });
+            }
+        });
+        let sessions = SessionLog::list(directory.path()).unwrap();
+        for index in 0..8 {
+            let session = sessions
+                .iter()
+                .find(|session| session.id == format!("session-{index}"))
+                .unwrap();
+            assert_eq!(
+                session.title.as_deref(),
+                Some(format!("Name {index} 0").as_str())
+            );
+        }
+        // No temporary file is left behind.
+        let mut names: Vec<_> = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| !name.ends_with(".jsonl"))
+            .collect();
+        names.sort();
+        assert_eq!(names, ["index.json", "titles.json", "titles.lock"]);
+    }
+
+    #[test]
+    fn a_damaged_name_store_is_set_aside() {
+        let directory = tempdir().unwrap();
+        fs::write(directory.path().join("titles.json"), "damaged").unwrap();
+        write_log(
+            directory.path(),
+            "01.jsonl",
+            &[
+                json!({"acp_session_id": "same"}),
+                user("Hi", "2026-09-01T10:00:00Z"),
+            ],
+        );
+        assert_eq!(SessionLog::list(directory.path()).unwrap()[0].title, None);
+        SessionLog::suggest_title(directory.path(), "same", "Name").unwrap();
+        assert_eq!(
+            SessionLog::list(directory.path()).unwrap()[0]
+                .title
+                .as_deref(),
+            Some("Name")
+        );
+        assert_eq!(
+            fs::read_to_string(directory.path().join("titles.damaged.json")).unwrap(),
+            "damaged"
+        );
+    }
+
+    #[test]
+    fn search_matches_every_word_in_any_field() {
+        let session = SessionSummary {
+            id: "abc-123".into(),
+            harness: "codex".into(),
+            harnesses: vec!["codex".into()],
+            last_message: "Fix the Parser".into(),
+            last_message_at: None,
+            title: Some("Release notes".into()),
+        };
+        for query in ["", "  ", "release", "PARSER notes", "abc codex", "fix 123"] {
+            assert!(session.matches(query), "{query}");
+        }
+        for query in ["missing", "release missing", "notes fix the"] {
+            assert_eq!(session.matches(query), query == "notes fix the", "{query}");
+        }
+        // Words do not match across two fields.
+        assert!(!session.matches("notesfix"));
+    }
+
+    #[test]
+    fn history_keeps_the_latest_prompts_of_each_log() {
+        let directory = tempdir().unwrap();
+        let prompts = |from: usize, to: usize| -> Vec<Value> {
+            (from..to)
+                .map(|index| user(&format!("Prompt {index}"), "2026-09-01T10:00:00Z"))
+                .collect()
+        };
+        write_log(directory.path(), "01.jsonl", &prompts(0, 700));
+        // The first prompt repeats the last one of the older log.
+        write_log(directory.path(), "02.jsonl", &prompts(699, 1300));
+        let history = SessionLog::prompt_history(directory.path()).unwrap();
+        assert_eq!(history.len(), 1000);
+        assert_eq!(history.first().unwrap(), "Prompt 300");
+        assert_eq!(history[399], "Prompt 699");
+        assert_eq!(history[400], "Prompt 700");
+        assert_eq!(history.last().unwrap(), "Prompt 1299");
     }
 }

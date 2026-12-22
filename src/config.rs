@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -8,6 +8,14 @@ use serde::{Deserialize, Serialize};
 
 pub const STATE_DIR: &str = ".agents";
 pub const SOUL_FILE: &str = "SOUL.md";
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ModelSettings {
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_config: BTreeMap<String, crate::acp::ConfigValue>,
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -97,6 +105,8 @@ pub struct AgentConfig {
     pub slug: String,
     pub description: String,
     pub harness: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub harness_settings: BTreeMap<String, ModelSettings>,
     pub model: Option<String>,
     pub thinking: Option<String>,
     /// Values for the agent's `model_config` options, by option id.
@@ -112,7 +122,7 @@ pub struct AgentConfig {
     pub idle_timeout: std::num::NonZeroU64,
 }
 
-pub fn default_idle_timeout() -> std::num::NonZeroU64 {
+fn default_idle_timeout() -> std::num::NonZeroU64 {
     std::num::NonZeroU64::new(300).unwrap()
 }
 
@@ -124,6 +134,7 @@ impl AgentConfig {
             slug: slug.to_owned(),
             description: description.to_owned(),
             harness: harness.to_owned(),
+            harness_settings: BTreeMap::new(),
             model: None,
             thinking: None,
             model_config: BTreeMap::new(),
@@ -132,6 +143,21 @@ impl AgentConfig {
             draft: String::new(),
             idle_timeout: default_idle_timeout(),
         }
+    }
+
+    pub fn select_harness(&mut self, harness: &str) {
+        if self.harness == harness {
+            return;
+        }
+        let saved = self.harness_settings.remove(harness).unwrap_or_default();
+        self.harness_settings.insert(
+            std::mem::replace(&mut self.harness, harness.to_owned()),
+            ModelSettings {
+                model: std::mem::replace(&mut self.model, saved.model),
+                thinking: std::mem::replace(&mut self.thinking, saved.thinking),
+                model_config: std::mem::replace(&mut self.model_config, saved.model_config),
+            },
+        );
     }
 
     pub fn load(root: &Path) -> Result<Self> {
@@ -152,6 +178,14 @@ pub fn update(root: &Path, edit: impl FnOnce(&mut serde_json::Value) -> Result<(
     let _guard = WRITER
         .lock()
         .map_err(|_| anyhow::anyhow!("agent config writer stopped"))?;
+    // Atomic replacement alone does not serialize writers in other terminals.
+    fs::create_dir_all(paths(root).runtime)?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(paths(root).runtime.join("settings.lock"))?;
+    lock.lock()?;
     let mut config = serde_json::from_slice(&fs::read(paths(root).config)?)?;
     edit(&mut config)?;
     write_config(root, &config)
@@ -160,13 +194,6 @@ pub fn update(root: &Path, edit: impl FnOnce(&mut serde_json::Value) -> Result<(
 pub fn save_permissions(root: &Path, permissions: &[crate::permissions::Approval]) -> Result<()> {
     update(root, |config| {
         config["permissions"] = serde_json::to_value(permissions)?;
-        Ok(())
-    })
-}
-
-pub fn save_permission_mode(root: &Path, mode: crate::permissions::Mode) -> Result<()> {
-    update(root, |config| {
-        config["permission_mode"] = serde_json::to_value(mode)?;
         Ok(())
     })
 }
@@ -222,6 +249,44 @@ pub fn paths(root: &Path) -> AgentPaths {
     }
 }
 
+pub fn create_structure(root: &Path) -> Result<()> {
+    let agent_paths = paths(root);
+    fs::create_dir_all(root.join("workspace"))?;
+    fs::create_dir_all(&agent_paths.skills)?;
+    fs::create_dir_all(&agent_paths.runtime)?;
+    fs::create_dir_all(&agent_paths.sessions)?;
+    ensure_memory(&agent_paths.state)?;
+    write_if_missing(&agent_paths.mcp, b"[]\n")?;
+    Ok(())
+}
+
+pub(crate) fn ensure_memory(state: &Path) -> Result<()> {
+    const PREVIOUS: &[u8] = b"agent.json\nSOUL.md\nmcps.json\nruntime/\nsessions/\n";
+    let ignore = state.join(".gitignore");
+    // Upgrade only an exact copy of the previous generated rules.
+    if !ignore.is_symlink() && fs::read(&ignore).is_ok_and(|rules| rules == PREVIOUS) {
+        OpenOptions::new()
+            .append(true)
+            .open(&ignore)?
+            .write_all(b"MEMORY.md\n")?;
+    }
+    write_if_missing(
+        &ignore,
+        b"agent.json\nSOUL.md\nmcps.json\nruntime/\nsessions/\nMEMORY.md\n",
+    )?;
+    write_if_missing(&state.join("MEMORY.md"), b"# Memory\n")
+}
+
+fn write_if_missing(path: &Path, contents: &[u8]) -> Result<()> {
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut file) => file
+            .write_all(contents)
+            .with_context(|| format!("could not write {}", path.display())),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("could not create {}", path.display())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +301,7 @@ mod tests {
 
         assert_eq!(AgentConfig::load(root.path()).unwrap().name, "Agent");
         let mut saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["permission_mode"], "full_access");
         assert_eq!(saved["idle_timeout"], 300);
         saved.as_object_mut().unwrap().remove("idle_timeout");
         assert_eq!(

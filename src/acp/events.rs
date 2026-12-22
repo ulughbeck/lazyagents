@@ -12,8 +12,10 @@ use super::{ContextUsage, Elicitation, ElicitationAnswer, ElicitationOutcome};
 pub enum ToolStatus {
     Pending,
     InProgress,
+    Paused,
     Completed,
     Failed,
+    Cancelled,
     #[serde(other)]
     Other,
 }
@@ -92,7 +94,23 @@ pub struct PermissionRequest {
 
 /// Receives what the agent does during a request.
 pub trait Handler {
+    /// A submitted follow-up or cancellation. Noninteractive handlers wait for ACP only.
+    async fn turn_input(&mut self) -> Result<Option<String>> {
+        std::future::pending().await
+    }
+    fn prepare_steer(&self, text: &str) -> Result<Vec<Value>> {
+        Ok(vec![serde_json::json!({"type":"text","text":text})])
+    }
+    fn steered(&mut self, _text: &str, _queued: bool) -> Result<()> {
+        Ok(())
+    }
+
     fn event(&mut self, event: StreamEvent) -> Result<()>;
+
+    /// Binary output is for live display only, never for the transcript.
+    fn image(&mut self, _data: &str) -> Result<()> {
+        Ok(())
+    }
 
     /// Asks the user about a request that is not cancelled. Returns the selected
     /// option id, or `None` to cancel the request.
@@ -114,8 +132,22 @@ pub trait Handler {
 }
 
 impl<H: Handler + ?Sized> Handler for &mut H {
+    async fn turn_input(&mut self) -> Result<Option<String>> {
+        (**self).turn_input().await
+    }
+    fn prepare_steer(&self, text: &str) -> Result<Vec<Value>> {
+        (**self).prepare_steer(text)
+    }
+    fn steered(&mut self, text: &str, queued: bool) -> Result<()> {
+        (**self).steered(text, queued)
+    }
+
     fn event(&mut self, event: StreamEvent) -> Result<()> {
         (**self).event(event)
+    }
+
+    fn image(&mut self, data: &str) -> Result<()> {
+        (**self).image(data)
     }
 
     fn permission(&mut self, request: &PermissionRequest) -> Result<Option<String>> {
@@ -150,10 +182,6 @@ pub(super) enum SessionUpdate {
     ConfigOptionUpdate {
         #[serde(rename = "configOptions")]
         config_options: Vec<Value>,
-    },
-    AvailableCommandsUpdate {
-        #[serde(rename = "availableCommands")]
-        available_commands: Vec<Value>,
     },
     Notice(Notice),
     CompactionUpdate(CompactionUpdate),
@@ -284,7 +312,8 @@ impl ToolUpdate {
 
 /// Converts session updates into events for one request.
 pub(super) struct Updates<H> {
-    handler: H,
+    pub(super) handler: H,
+    images: std::collections::HashSet<u64>,
     citations: CitationFilter,
     answer: String,
 }
@@ -293,6 +322,7 @@ impl<H: Handler> Updates<H> {
     pub(super) fn new(handler: H) -> Self {
         Self {
             handler,
+            images: Default::default(),
             citations: CitationFilter::default(),
             answer: String::new(),
         }
@@ -303,6 +333,40 @@ impl<H: Handler> Updates<H> {
             self.answer.push_str(text);
         }
         self.handler.event(event)
+    }
+
+    /// Both ACP versions can send images in message and tool content. V2
+    /// may repeat a chunk in the final message, so display each image once.
+    pub(super) fn images(&mut self, value: &mut Value, display: bool) -> Result<()> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    self.images(item, display)?;
+                }
+            }
+            Value::Object(fields)
+                if fields.get("type").and_then(Value::as_str) == Some("image") =>
+            {
+                if let Some(data) = fields.get("data").and_then(Value::as_str) {
+                    if display && self.images.len() < 10 && data.len() <= 7_000_000 {
+                        let mut hash = DefaultHasher::new();
+                        data.hash(&mut hash);
+                        if self.images.insert(hash.finish()) {
+                            self.handler.image(data)?;
+                        }
+                    }
+                    *value = serde_json::json!({"type":"text","text":"[Image]"});
+                }
+            }
+            Value::Object(fields) => {
+                if let Some(content) = fields.get_mut("content") {
+                    self.images(content, display)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     pub(super) fn permission(&mut self, request: &PermissionRequest) -> Result<Option<String>> {
@@ -341,7 +405,6 @@ impl<H: Handler> Updates<H> {
             // The client handles these updates itself.
             SessionUpdate::UsageUpdate(_)
             | SessionUpdate::ConfigOptionUpdate { .. }
-            | SessionUpdate::AvailableCommandsUpdate { .. }
             | SessionUpdate::CompactionUpdate(_)
             | SessionUpdate::Other => return Ok(()),
         };

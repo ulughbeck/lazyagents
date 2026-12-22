@@ -1,20 +1,18 @@
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use anyhow::{anyhow, bail, Context, Result};
 use inquire::validator::{StringValidator, Validation};
-use inquire::{Confirm, InquireError, Select, Text};
-use tokio::process::Command;
+use inquire::{Select, Text};
 
 use crate::acp::{Client, ConfigKind, ConfigValue};
-use crate::config::{paths, AgentConfig};
-use crate::harness;
+use crate::config::{create_structure, paths, AgentConfig};
 use crate::harness::Harness;
-use crate::prompts::{CancellationInput, Cancelled};
+use crate::prompts::{confirm, inquire, CancellationInput, Cancelled};
+use crate::{harness, runtime};
 
 const SOUL_WRITER: &str = "You write precise system prompts for small AI agents. Return only the finished Markdown system prompt. Do not use a code fence. Define the agent's identity, purpose, operating principles, boundaries, and response style. Keep it concise and useful. Do not invent tools, skills, files, or facts that were not supplied.";
 
@@ -31,7 +29,12 @@ pub async fn run(root: PathBuf) -> Result<()> {
 async fn run_setup(root: PathBuf) -> Result<()> {
     let available = harness::installed();
     if available.is_empty() {
-        bail!("no supported harness is installed; install a supported runtime first");
+        let commands = harness::all()
+            .iter()
+            .map(|h| h.runtime_command())
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!("no supported harness is installed. Install one of {commands}");
     }
 
     println!("Create an Agent in {}\n", display_path(&root));
@@ -65,7 +68,7 @@ async fn run_setup(root: PathBuf) -> Result<()> {
             return Err(Cancelled.into());
         }
     }
-    ensure_authentication(selected).await?;
+    runtime::ensure_authentication(selected).await?;
 
     let state = paths(&root).state;
     let state_existed = state.exists();
@@ -119,9 +122,9 @@ async fn create_agent(
 ) -> Result<()> {
     let mut config = AgentConfig::new(name.trim(), slug, description.trim(), selected.id());
     config.color = Some(crate::config::AgentColor::random());
-    harness::install_adapter(root, selected).await?;
+    runtime::adapters::install(selected).await?;
 
-    let launch = harness::launch(root, &config.harness, SOUL_WRITER)?;
+    let launch = runtime::launch(root, &config.harness, SOUL_WRITER)?;
     let input = CancellationInput::new()?;
     let spinner = crate::progress::start("Preparing harness...".to_owned());
     let client = tokio::select! {
@@ -151,6 +154,20 @@ async fn create_agent(
     .await?;
     config.thinking.clone_from(&thinking.value);
     show_selection("Reasoning level", &thinking)?;
+    let mut asked = Vec::new();
+    while let Some(option) = client
+        .model_config_options()
+        .into_iter()
+        .find(|o| o.category() == Some("speed") && !asked.iter().any(|id| id == o.id()))
+        .cloned()
+    {
+        asked.push(option.id().to_owned());
+        let value = crate::prompts::choose_model_config(&option)?.ok_or(Cancelled)?;
+        if value != option.value() {
+            client.set_config_option(option.id(), value.clone()).await?;
+        }
+        config.model_config.insert(option.id().to_owned(), value);
+    }
     let input = CancellationInput::new()?;
     let spinner = crate::progress::start("Creating SOUL.md...".to_owned());
     let soul = tokio::select! {
@@ -177,69 +194,6 @@ async fn create_agent(
     config.save(root)?;
     write_launcher(&root.join(&config.slug))?;
     Ok(())
-}
-
-async fn ensure_authentication(harness: &dyn Harness) -> Result<()> {
-    let Some(authentication) = harness.authentication() else {
-        return Ok(());
-    };
-    if (authentication.has_provider_credentials)() {
-        return Ok(());
-    }
-    let executable = harness::find_command(harness.runtime_command())
-        .with_context(|| format!("{} is no longer available", harness.display_name()))?;
-    let authenticated = Command::new(&executable)
-        .args(authentication.status_args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .map(|status| status.success())
-        .unwrap_or(false);
-    if authenticated {
-        return Ok(());
-    }
-
-    if !confirm(
-        &format!("{} is not signed in. Sign in now", harness.display_name()),
-        true,
-    )? {
-        bail!("{} authentication is required", harness.display_name());
-    }
-    let status = Command::new(executable)
-        .args(authentication.login_args)
-        .status()
-        .await
-        .with_context(|| format!("could not start {} login", harness.display_name()))?;
-    if !status.success() {
-        bail!("{} login did not complete", harness.display_name());
-    }
-    Ok(())
-}
-
-fn create_structure(root: &Path) -> Result<()> {
-    let agent_paths = paths(root);
-    fs::create_dir_all(root.join("workspace"))?;
-    fs::create_dir_all(&agent_paths.skills)?;
-    fs::create_dir_all(&agent_paths.runtime)?;
-    fs::create_dir_all(&agent_paths.sessions)?;
-    write_if_missing(&agent_paths.mcp, b"[]\n")?;
-    write_if_missing(
-        &agent_paths.state.join(".gitignore"),
-        b"agent.json\nSOUL.md\nmcps.json\nruntime/\nsessions/\n",
-    )?;
-    Ok(())
-}
-
-fn write_if_missing(path: &Path, contents: &[u8]) -> Result<()> {
-    match OpenOptions::new().write(true).create_new(true).open(path) {
-        Ok(mut file) => file
-            .write_all(contents)
-            .with_context(|| format!("could not write {}", path.display())),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("could not create {}", path.display())),
-    }
 }
 
 struct AgentFiles {
@@ -375,15 +329,6 @@ fn text(label: &str, validator: impl StringValidator + 'static) -> Result<String
     .map(|value| value.trim().to_owned())
 }
 
-fn confirm(label: &str, default: bool) -> Result<bool> {
-    inquire(label, || {
-        Confirm::new(label)
-            .with_default(default)
-            .with_formatter(&|_| String::new())
-            .prompt()
-    })
-}
-
 async fn choose_option(
     client: &mut Client,
     kind: ConfigKind,
@@ -416,20 +361,6 @@ async fn choose_option(
 struct WizardSelection {
     value: Option<String>,
     label: String,
-}
-
-fn inquire<T>(
-    message: &str,
-    prompt: impl FnOnce() -> std::result::Result<T, InquireError>,
-) -> Result<T> {
-    let result = crate::prompts::run(message, prompt);
-    match result {
-        Ok(value) => Ok(value),
-        Err(InquireError::OperationCanceled | InquireError::OperationInterrupted) => {
-            Err(Cancelled.into())
-        }
-        Err(error) => Err(error.into()),
-    }
 }
 
 fn optional_confirm(label: &str, default: bool) -> Result<bool> {

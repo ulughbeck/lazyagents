@@ -14,8 +14,8 @@ pub const REMEMBER: &str = "lazyagents:remember";
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
-    #[default]
     Ask,
+    #[default]
     FullAccess,
 }
 

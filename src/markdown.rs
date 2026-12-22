@@ -153,7 +153,16 @@ fn render_formatted(source: &str, styled: bool) -> String {
         return String::new();
     }
     let [bold, italic, light_gray, reset] = if styled {
-        [BOLD, ITALIC, LIGHT_GRAY, RESET]
+        [
+            BOLD,
+            ITALIC,
+            if crate::terminal::light() {
+                "\x1b[38;5;238m"
+            } else {
+                LIGHT_GRAY
+            },
+            RESET,
+        ]
     } else {
         [""; 4]
     };
@@ -199,14 +208,19 @@ fn render_formatted(source: &str, styled: bool) -> String {
                 output.push_str(reset);
                 newline(&mut output);
             }
-            Event::Start(Tag::Link { dest_url, .. }) => {
+            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
                 output.push('[');
-                links.push(dest_url.into_string());
+                links.push((output.len() - 1, sanitize(&dest_url)));
             }
-            Event::End(TagEnd::Link) => {
+            Event::End(TagEnd::Link | TagEnd::Image) => {
+                let (offset, dest) = links.pop().expect("balanced markdown link");
                 output.push_str("](");
-                output.push_str(&links.pop().unwrap_or_default());
+                output.push_str(&dest);
                 output.push(')');
+                if styled && links.is_empty() {
+                    let label = output.split_off(offset);
+                    output.push_str(&crate::terminal::links::link(&label, &dest));
+                }
             }
             Event::Start(Tag::List(start)) => lists.push(start),
             Event::End(TagEnd::List(_)) => {
@@ -227,11 +241,20 @@ fn render_formatted(source: &str, styled: bool) -> String {
             Event::End(TagEnd::Item) => newline(&mut output),
             Event::End(TagEnd::Paragraph) => newline(&mut output),
             Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
-                output.push_str(&text)
+                let text = sanitize(&text);
+                if styled && links.is_empty() {
+                    output.push_str(&crate::terminal::links::auto(&text));
+                } else {
+                    output.push_str(&text);
+                }
             }
             Event::Code(code) => {
                 output.push_str(light_gray);
-                output.push_str(&code);
+                if styled && links.is_empty() {
+                    output.push_str(&crate::terminal::links::link(&code, &code));
+                } else {
+                    output.push_str(&code);
+                }
                 output.push_str(reset);
             }
             Event::SoftBreak | Event::HardBreak => newline(&mut output),

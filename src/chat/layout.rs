@@ -112,8 +112,11 @@ fn layout(editor: &Editor, size: (u16, u16)) -> Layout {
         Some(editor.cursor + prefix.len()),
     );
     let choices = editor.choices();
-    // Agents can offer many commands. Selection scrolls the menu.
-    let menu_count = choices.len().min(height.saturating_sub(1)).min(8);
+    // Scroll the command list on short terminals.
+    let menu_count = choices
+        .len()
+        .min(height.saturating_sub(1))
+        .min((height / 2).clamp(8, 14));
     let capacity = (height - menu_count).min(8);
     let start = input
         .cursor
@@ -136,7 +139,7 @@ fn layout(editor: &Editor, size: (u16, u16)) -> Layout {
         rows.push(if std::env::var_os("NO_COLOR").is_some() {
             text
         } else {
-            format!("\x1b[{color}m{text}\x1b[0m")
+            format!("\x1b[{}m{text}\x1b[0m", crate::terminal::color(color))
         });
     }
     Layout { rows, cursor }
@@ -195,12 +198,16 @@ impl Display {
         let layout = layout(editor, size);
         write!(out, "\x1b[?2026h\x1b[?25l\x1b[?7h")?;
         self.clear(out, size.1)?;
-        write!(out, "\x1b]133;A;redraw=1\x07")?;
+        // OSC 133 A starts a new shell prompt and clears active OSC 7501
+        // records. A mid-turn draft is a continuation of the current prompt.
+        if !editor.steering {
+            write!(out, "\x1b]133;A;redraw=1\x07")?;
+        }
         for (index, row) in layout.rows.iter().enumerate() {
             if index > 0 {
                 write!(out, "\r\n")?;
             }
-            if index > 0 {
+            if index > 0 || editor.steering {
                 write!(out, "\x1b]133;P;k=s\x07")?;
             }
             write!(out, "{row}")?;
@@ -239,14 +246,31 @@ impl Display {
     }
 
     pub fn finish(&mut self, out: &mut impl Write, line: &str, size: (u16, u16)) -> io::Result<()> {
+        let line = if Command::parse(line.trim()).is_some() {
+            ""
+        } else {
+            line
+        };
+        self.finish_text(out, line, size)
+    }
+
+    /// During a turn even a slash-prefixed message is literal user text.
+    pub fn finish_text(
+        &mut self,
+        out: &mut impl Write,
+        line: &str,
+        size: (u16, u16),
+    ) -> io::Result<()> {
         write!(out, "\x1b[?2026h\x1b[?25l")?;
         self.clear(out, size.1)?;
         write!(out, "\x1b]133;C\x07")?;
         write!(out, "\x1b[?7h")?;
-        if !line.trim().is_empty() && Command::parse(line.trim()).is_none() {
+        if !line.trim().is_empty() {
             write!(
                 out,
-                "\x1b[0;97m| \x1b[0m\x1b[0;1;97m{}\x1b[0m\r\n",
+                "\x1b[{}m| \x1b[0m\x1b[{}m{}\x1b[0m\r\n",
+                crate::terminal::color("0;97"),
+                crate::terminal::color("0;1;97"),
                 line.replace('\n', "\r\n")
             )?;
         }
@@ -294,7 +318,6 @@ mod tests {
             "pi",
             "model",
             "medium",
-            crate::permissions::Mode::FullAccess,
         );
         let mut ops = vec![
             json!({"write": format!("PREVIOUS shell output with an intact long suffix SENTINEL\r\nAssistant response that must return after resizing RESPONSE_END\r\n{}", header.render(true).replace('\n',"\r\n"))}),

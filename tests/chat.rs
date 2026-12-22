@@ -7,6 +7,11 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+#[path = "chat/protocol.rs"]
+mod protocol;
+#[path = "chat/terminal.rs"]
+mod terminal;
+
 struct Chat {
     child: Child,
     output: mpsc::Receiver<u8>,
@@ -21,7 +26,12 @@ impl Chat {
     }
 
     fn start_with_args(root: &std::path::Path, resume: bool, args: &[&str]) -> Self {
+        Self::start_protocol(root, resume, args, "1")
+    }
+
+    fn start_protocol(root: &std::path::Path, resume: bool, args: &[&str], version: &str) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_lazyagents"));
+        command.env_clear().env("LAZYAGENTS_ACP_VERSION", version);
         command.arg("chat").args(args);
         if resume {
             command.args(["--resume", "test"]);
@@ -129,6 +139,7 @@ fn agent() -> tempfile::TempDir {
     fs::write(root.path().join(".agents/SOUL.md"), "Test").unwrap();
     let adapter = root.path().join("bin/opencode");
     fs::write(&adapter, r#"#!/bin/sh
+if [ -n "$LAZYAGENTS_PI_READY" ]; then : > "$LAZYAGENTS_PI_READY"; fi
 prompts=0
 while IFS= read -r line; do
   printf '%s\n' "$line" >> requests.jsonl
@@ -370,12 +381,28 @@ fn missing_harness_is_reported_before_missing_adapter() {
 }
 
 #[test]
+fn default_full_access_approves_active_requests_without_saving_grants() {
+    let root = agent();
+    let mut chat = Chat::start(root.path(), false);
+    chat.send("/status\nPermission\n/quit\n");
+    chat.wait_status("permissions: full access");
+    chat.wait_for_exit();
+    let decisions = answers(root.path(), 78);
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0]["outcome"]["optionId"], "allow");
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.path().join(".agents/agent.json")).unwrap()).unwrap();
+    assert!(config.get("permissions").is_none());
+}
+
+#[test]
 fn terminal_formats_submitted_prompts_and_shows_waiting_before_output() {
     let root = agent();
     let config_path = root.path().join(".agents/agent.json");
     let mut initial_config: serde_json::Value =
         serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     initial_config["draft"] = "recovered draft".into();
+    initial_config["permission_mode"] = "ask".into();
     fs::write(&config_path, initial_config.to_string()).unwrap();
 
     let adapter = root.path().join("bin/opencode");
@@ -427,6 +454,8 @@ fn terminal_formats_submitted_prompts_and_shows_waiting_before_output() {
     let (mut chat, mut terminal, _slave) = terminal_chat(root.path(), 40, 24);
     wait_terminal(&mut chat, &mut terminal, "recovered draft");
     wait_terminal(&mut chat, &mut terminal, "\r\x1b[17C");
+    assert!(chat.text.contains("harness: "));
+    assert!(!chat.text.contains("ask for approval"));
     let rule = "─".repeat(40).bytes().map(char::from).collect::<String>();
     let first_input = chat.text.rsplit(" commands").next().unwrap();
     assert_eq!(
@@ -447,10 +476,8 @@ fn terminal_formats_submitted_prompts_and_shows_waiting_before_output() {
             unsafe { libc::ioctl(terminal.as_raw_fd(), libc::TIOCSWINSZ as _, &size) },
             0
         );
-        assert_eq!(
-            unsafe { libc::kill(chat.child.id() as i32, libc::SIGWINCH) },
-            0
-        );
+        // TIOCSWINSZ already sends SIGWINCH to the foreground process group.
+        // A duplicate signal can make the next resize consume a stale frame.
         wait_terminal(chat, terminal, "\x1b[?2026h");
         wait_terminal(chat, terminal, cursor);
         let rule = "─"
@@ -573,7 +600,7 @@ fn terminal_formats_submitted_prompts_and_shows_waiting_before_output() {
     wait_terminal(&mut chat, &mut terminal, "> ");
     terminal.write_all(b"Wait\r").unwrap();
     wait_terminal(&mut chat, &mut terminal, "Waiting\r\n");
-    terminal.write_all(b"\x1b[A\x03").unwrap();
+    terminal.write_all(b"\x1b[D").unwrap();
     std::thread::sleep(Duration::from_millis(100));
     assert!(!fs::read_to_string(root.path().join("requests.jsonl"))
         .unwrap()
@@ -600,19 +627,8 @@ fn terminal_formats_submitted_prompts_and_shows_waiting_before_output() {
     terminal.write_all(b"\r").unwrap();
     wait_terminal(&mut chat, &mut terminal, "Reasoning: High");
     wait_terminal(&mut chat, &mut terminal, "> ");
-    terminal.write_all(b"/permissions\r").unwrap();
-    wait_terminal(&mut chat, &mut terminal, "> ask for approval");
-    terminal.write_all(b"\x1b[B\r").unwrap();
-    wait_terminal(&mut chat, &mut terminal, "permissions full access");
-    wait_terminal(&mut chat, &mut terminal, "> ");
-    let config: serde_json::Value =
-        serde_json::from_slice(&fs::read(root.path().join(".agents/agent.json")).unwrap()).unwrap();
-    assert_eq!(config["permission_mode"], "full_access");
-    assert_eq!(config["permissions"].as_array().unwrap().len(), 1);
-    terminal.write_all(b"/permissions\r").unwrap();
-    wait_terminal(&mut chat, &mut terminal, "> full access");
-    terminal.write_all(b"\x1b[A\r").unwrap();
-    wait_terminal(&mut chat, &mut terminal, "permissions ask for approval");
+    terminal.write_all(b"/status\r").unwrap();
+    wait_terminal(&mut chat, &mut terminal, "permissions: ask for approval");
     wait_terminal(&mut chat, &mut terminal, "> ");
     let config: serde_json::Value =
         serde_json::from_slice(&fs::read(root.path().join(".agents/agent.json")).unwrap()).unwrap();
@@ -646,7 +662,14 @@ fn terminal_formats_submitted_prompts_and_shows_waiting_before_output() {
     terminal.write_all(b"/").unwrap();
     wait_terminal(&mut chat, &mut terminal, "\r\x1b[3C");
     let menu = &chat.text[menu_start..];
-    for name in ["/model", "/permissions", "/new", "/status", "/quit"] {
+    for name in [
+        "/model",
+        "/new",
+        "/status",
+        "/quit",
+        "/sessions",
+        "/harness",
+    ] {
         assert!(
             menu.contains(name),
             "missing {name} in command menu: {menu:?}"
@@ -654,12 +677,12 @@ fn terminal_formats_submitted_prompts_and_shows_waiting_before_output() {
     }
     if std::env::var_os("NO_COLOR").is_none() {
         assert!(menu.contains("\x1b[97m> /model"));
-        assert!(menu.contains("\x1b[38;5;250m  /permissions"));
+        assert!(menu.contains("\x1b[38;5;250m  /new"));
     }
     for columns in [100, 24, 40] {
         resize_input(&mut chat, &mut terminal, columns, "\r\x1b[3C");
     }
-    terminal.write_all(b"\x1b[A\x1b[A\x1b[B\x1b[A\r").unwrap();
+    terminal.write_all(b"\x1b[A\x1b[B\x1b[B\x1b[B\r").unwrap();
     wait_terminal(
         &mut chat,
         &mut terminal,
@@ -759,7 +782,7 @@ fn terminal_formats_submitted_prompts_and_shows_waiting_before_output() {
         .filter(|request| request["method"] == "session/prompt")
         .all(|request| !matches!(
             request["params"]["prompt"][0]["text"].as_str(),
-            Some("/model" | "/thinking" | "/permissions" | "/new" | "/status")
+            Some("/model" | "/new" | "/status" | "/sessions" | "/harness" | "/quit")
         )));
 }
 
@@ -898,6 +921,16 @@ fn terminal_command(
     rows: u16,
     subcommand: &str,
 ) -> (Chat, fs::File, fs::File) {
+    terminal_with_env(root, columns, rows, subcommand, &[])
+}
+
+fn terminal_with_env(
+    root: &std::path::Path,
+    columns: u16,
+    rows: u16,
+    subcommand: &str,
+    env: &[(&str, &str)],
+) -> (Chat, fs::File, fs::File) {
     use std::os::fd::FromRawFd;
     use std::os::unix::process::CommandExt;
     let mut master = -1;
@@ -929,7 +962,12 @@ fn terminal_command(
     command
         .arg(subcommand)
         .current_dir(root)
+        .env_clear()
         .env("TERM", "xterm-256color")
+        .envs(env.iter().copied())
+        .env("HOME", root)
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("LAZYAGENTS_ACP_VERSION", "1")
         .env(
             "PATH",
             format!(
@@ -1194,9 +1232,9 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 printf '%s\n' "$prefix" > npm-prefix
-mkdir -p "$prefix/node_modules/.bin" "$prefix/node_modules/@automatalabs/pi-acp"
+mkdir -p "$prefix/node_modules/.bin" "$prefix/node_modules/pi-acp"
 printf '%s\n' 'partial install' > "$prefix/node_modules/.bin/pi-acp"
-printf '%s\n' '{"version":"0.0.0"}' > "$prefix/node_modules/@automatalabs/pi-acp/package.json"
+printf '%s\n' '{"version":"0.0.0"}' > "$prefix/node_modules/pi-acp/package.json"
 printf '%s\n' "$$" > npm.pid
 sleep 60 &
 sleeper=$!
@@ -1212,7 +1250,7 @@ kill "$sleeper"
 wait "$sleeper" 2>/dev/null || true
 cp bin/opencode "$prefix/node_modules/.bin/pi-acp"
 chmod +x "$prefix/node_modules/.bin/pi-acp"
-printf '%s\n' '{"version":"99.0.0"}' > "$prefix/node_modules/@automatalabs/pi-acp/package.json"
+printf '%s\n' '{"version":"0.0.36"}' > "$prefix/node_modules/pi-acp/package.json"
 "#,
         ),
     ] {
@@ -1227,15 +1265,15 @@ fn existing_pi_agent() -> tempfile::TempDir {
     let root = preparing_agent();
     let runtime = root.path().join(".agents/runtime/acp-pi");
     fs::create_dir_all(runtime.join("node_modules/.bin")).unwrap();
-    fs::create_dir_all(runtime.join("node_modules/@automatalabs/pi-acp")).unwrap();
+    fs::create_dir_all(runtime.join("node_modules/pi-acp")).unwrap();
     let mut binary = fs::read(root.path().join("bin/opencode")).unwrap();
     binary.extend_from_slice(b"\n# previous adapter\n");
     let path = runtime.join("node_modules/.bin/pi-acp");
     fs::write(&path, binary).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(
-        runtime.join("node_modules/@automatalabs/pi-acp/package.json"),
-        r#"{"version":"1.0.0"}"#,
+        runtime.join("node_modules/pi-acp/package.json"),
+        r#"{"version":"0.0.36"}"#,
     )
     .unwrap();
     fs::write(runtime.join("old-only"), "previous files").unwrap();
@@ -1245,6 +1283,15 @@ fn existing_pi_agent() -> tempfile::TempDir {
 }
 
 fn assert_no_adapter_temporary_files(root: &std::path::Path) {
+    let adapters = root.join(".lazyagents/adapters");
+    assert!(!adapters.join(".staging").exists());
+    assert!(!adapters.join(".locks").exists());
+    if let Ok(prefix) = fs::read_to_string(root.join("npm-prefix")) {
+        assert!(!std::path::Path::new(prefix.trim())
+            .parent()
+            .unwrap()
+            .exists());
+    }
     for entry in fs::read_dir(root.join(".agents/runtime")).unwrap() {
         let path = entry.unwrap().path();
         assert!(
@@ -1545,8 +1592,7 @@ fn setup_preparation_cancellation_preserves_existing_adapter() {
         let root = existing_pi_agent();
         let runtime = root.path().join(".agents/runtime/acp-pi");
         let binary = fs::read(runtime.join("node_modules/.bin/pi-acp")).unwrap();
-        let manifest =
-            fs::read(runtime.join("node_modules/@automatalabs/pi-acp/package.json")).unwrap();
+        let manifest = fs::read(runtime.join("node_modules/pi-acp/package.json")).unwrap();
         let config = fs::read(root.path().join(".agents/agent.json")).unwrap();
         fs::write(root.path().join("buddy"), "old launcher").unwrap();
         let (mut chat, mut terminal, _slave) = terminal_command(root.path(), 80, 24, "init");
@@ -1578,8 +1624,14 @@ fn setup_preparation_cancellation_preserves_existing_adapter() {
                 .trim(),
         );
         assert_eq!(
-            prefix.parent().unwrap().canonicalize().unwrap(),
-            runtime.parent().unwrap().canonicalize().unwrap()
+            prefix
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            std::env::temp_dir().canonicalize().unwrap()
         );
         assert_ne!(prefix, runtime.canonicalize().unwrap());
         assert_eq!(
@@ -1597,7 +1649,7 @@ fn setup_preparation_cancellation_preserves_existing_adapter() {
             binary
         );
         assert_eq!(
-            fs::read(runtime.join("node_modules/@automatalabs/pi-acp/package.json")).unwrap(),
+            fs::read(runtime.join("node_modules/pi-acp/package.json")).unwrap(),
             manifest
         );
         assert_eq!(
@@ -1627,11 +1679,11 @@ fn repair_replaces_adapter_only_after_valid_installation() {
     for (finish, error) in [
         ("exit 1\n", Some("npm could not install")),
         (
-            "printf '%s\\n' '{\"version\":\"0.7.0\"}' > \"$prefix/node_modules/@automatalabs/pi-acp/package.json\"\n",
-            Some("needs 0.9.4 or newer"),
+            "printf '%s\\n' '{\"version\":\"0.7.0\"}' > \"$prefix/node_modules/pi-acp/package.json\"\n",
+            Some("needs 0.0.36"),
         ),
         (
-            "printf '%s\\n' 'invalid' > \"$prefix/node_modules/@automatalabs/pi-acp/package.json\"\n",
+            "printf '%s\\n' 'invalid' > \"$prefix/node_modules/pi-acp/package.json\"\n",
             Some("could not parse"),
         ),
         (
@@ -1648,7 +1700,7 @@ fn repair_replaces_adapter_only_after_valid_installation() {
         let runtime = root.path().join(".agents/runtime/acp-pi");
         let binary = fs::read(runtime.join("node_modules/.bin/pi-acp")).unwrap();
         let manifest =
-            fs::read(runtime.join("node_modules/@automatalabs/pi-acp/package.json")).unwrap();
+            fs::read(runtime.join("node_modules/pi-acp/package.json")).unwrap();
         let npm = root.path().join("bin/npm");
         let script = fs::read_to_string(&npm).unwrap();
         fs::write(npm, format!("{script}{finish}")).unwrap();
@@ -1667,15 +1719,16 @@ fn repair_replaces_adapter_only_after_valid_installation() {
             assert!(stderr.contains(error), "{stderr}");
             assert_eq!(fs::read(runtime.join("node_modules/.bin/pi-acp")).unwrap(), binary);
             assert_eq!(
-                fs::read(runtime.join("node_modules/@automatalabs/pi-acp/package.json")).unwrap(),
+                fs::read(runtime.join("node_modules/pi-acp/package.json")).unwrap(),
                 manifest
             );
             assert_eq!(fs::read_to_string(runtime.join("old-only")).unwrap(), "previous files");
         } else {
-            assert!(String::from_utf8_lossy(&output.stdout).contains("adapter 99.0.0 is ready"));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("adapter 0.0.36 is ready"));
+            let runtime = root.path().join(".lazyagents/adapters/pi-acp/0.0.36");
             let npm_args = fs::read_to_string(root.path().join("npm-args")).unwrap();
             assert!(
-                npm_args.lines().any(|arg| arg == "@automatalabs/pi-acp@>=0.9.4 <1.0.0"),
+                npm_args.lines().any(|arg| arg == "pi-acp@0.0.36"),
                 "{npm_args}"
             );
             assert_eq!(
@@ -1683,8 +1736,8 @@ fn repair_replaces_adapter_only_after_valid_installation() {
                 fs::read(root.path().join("bin/opencode")).unwrap()
             );
             assert_eq!(
-                fs::read_to_string(runtime.join("node_modules/@automatalabs/pi-acp/package.json")).unwrap(),
-                "{\"version\":\"99.0.0\"}\n"
+                fs::read_to_string(runtime.join("node_modules/pi-acp/package.json")).unwrap(),
+                "{\"version\":\"0.0.36\"}\n"
             );
             assert!(!runtime.join("old-only").exists());
         }
@@ -2001,6 +2054,13 @@ fn add_messages(root: &std::path::Path, after_session: &[String], in_prompt: &[S
     fs::write(adapter, source).unwrap();
 }
 
+fn with_session_title(root: &std::path::Path, title: &str) {
+    let update = session_update(serde_json::json!({
+        "sessionUpdate": "session_info_update", "title": title
+    }));
+    add_messages(root, &[], &[update]);
+}
+
 fn compaction(id: &str, status: &str) -> String {
     session_update(serde_json::json!({
         "sessionUpdate": "compaction_update", "compactionId": id, "status": status
@@ -2029,10 +2089,10 @@ fn commands(commands: &[(&str, &str, Option<&str>)]) -> String {
 fn logged_records(root: &std::path::Path) -> Vec<serde_json::Value> {
     let path = fs::read_dir(root.join(".agents/sessions"))
         .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "jsonl"))
+        .unwrap();
     fs::read_to_string(path)
         .unwrap()
         .lines()
@@ -2046,6 +2106,67 @@ fn sent_requests(root: &std::path::Path) -> Vec<serde_json::Value> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+fn program_states(chat: &Chat) -> Vec<&str> {
+    chat.text
+        .split("\x1b]7501;")
+        .skip(1)
+        .filter(|s| !s.starts_with('?'))
+        .map(|report| {
+            report
+                .split_once("\x1b\\")
+                .unwrap()
+                .0
+                .strip_prefix("state=")
+                .unwrap()
+                .strip_suffix(":app=lazyagents")
+                .unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn terminal_reports_failures_recovery_and_exit_without_exposing_chat_content() {
+    let root = agent();
+    let (mut chat, mut terminal, _slave) = terminal_chat(root.path(), 80, 24);
+    wait_terminal(&mut chat, &mut terminal, "> ");
+    assert_eq!(program_states(&chat), ["idle"]);
+    terminal.write_all(b"Fail\r").unwrap();
+    wait_terminal(&mut chat, &mut terminal, "could not complete the request");
+    wait_terminal(&mut chat, &mut terminal, "> ");
+    assert_eq!(program_states(&chat), ["idle", "working", "error"]);
+    // Auto-approved requests do not block on a user.
+    terminal.write_all(b"Permission\r").unwrap();
+    wait_terminal(&mut chat, &mut terminal, "After\r\n");
+    wait_terminal(&mut chat, &mut terminal, "> ");
+    terminal.write_all(b"/quit\r").unwrap();
+    wait_terminal(&mut chat, &mut terminal, "\x1b[23;0t");
+    chat.wait_for_exit();
+    assert_eq!(
+        program_states(&chat),
+        ["idle", "working", "error", "working", "done", "clear"]
+    );
+}
+
+#[test]
+fn terminal_title_uses_the_agent_name_until_chat_exits() {
+    let root = agent();
+    let path = root.path().join(".agents/agent.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["name"] = "My\nAgent\x07\x1b".into();
+    fs::write(path, config.to_string()).unwrap();
+
+    let (mut chat, mut terminal, _slave) = terminal_chat(root.path(), 80, 24);
+    wait_terminal(&mut chat, &mut terminal, "> ");
+    assert!(chat.text.contains("\x1b[22;0t\x1b]0;My Agent\x07"));
+    terminal.write_all(b"/new\r").unwrap();
+    wait_terminal(&mut chat, &mut terminal, "> ");
+    assert!(!chat.text.contains("\x1b[23;0t"));
+    terminal.write_all(b"/quit\r").unwrap();
+    wait_terminal(&mut chat, &mut terminal, "\x1b[23;0t");
+    chat.wait_for_exit();
+    assert_eq!(chat.text.matches("\x1b[22;0t").count(), 1);
 }
 
 #[test]
@@ -2079,6 +2200,9 @@ fn piped_chat_keeps_notices_off_stdout_and_compaction_in_history() {
         chat.status_text.push(char::from(byte));
     }
     assert_eq!(chat.text, "Before\n\nAfter\n\n");
+    assert!(!chat.status_text.contains("\x1b]0;"));
+    assert!(program_states(&chat).is_empty());
+    assert!(!chat.status_text.contains("\x1b]7501;"));
     assert!(chat.status_text.contains("! Prompt notice: Details\n"));
     assert!(chat.status_text.contains("Context compacted\n"));
     assert!(!chat.status_text.contains("Hidden summary"));
@@ -2128,7 +2252,27 @@ fn piped_chat_keeps_notices_off_stdout_and_compaction_in_history() {
 }
 
 #[test]
-fn terminal_menu_shows_agent_commands_and_prints_idle_lines_above_the_editor() {
+fn sessions_switches_to_a_matching_conversation_in_chat() {
+    let root = agent();
+    with_session_title(root.path(), "Moon landing");
+    let mut first = Chat::start(root.path(), false);
+    first.send("First message\n/quit\n");
+    first.wait_for_exit();
+
+    let (mut chat, mut terminal, _slave) = terminal_chat(root.path(), 80, 24);
+    wait_terminal(&mut chat, &mut terminal, "> ");
+    terminal.write_all(b"/sessions moon\r").unwrap();
+    wait_terminal(&mut chat, &mut terminal, "Moon landing");
+    terminal.write_all(b"\r").unwrap();
+    wait_terminal(&mut chat, &mut terminal, "Session resumed");
+    wait_terminal(&mut chat, &mut terminal, "First message");
+    wait_terminal(&mut chat, &mut terminal, "> ");
+    terminal.write_all(b"/quit\r").unwrap();
+    chat.wait_for_exit();
+}
+
+#[test]
+fn terminal_menu_ignores_harness_commands_and_still_prints_idle_notices() {
     let root = agent();
     let first = commands(&[
         ("status", "agent status", None),
@@ -2145,6 +2289,7 @@ fn terminal_menu_shows_agent_commands_and_prints_idle_lines_above_the_editor() {
             first,
             notice("error", "Session notice", Some("Check MCP")),
             format!("sleep 0.5; printf '%s\\n' '{later}'"),
+            notice("info", "Commands received", None),
         ],
         &[compaction("c1", "failed")],
     );
@@ -2157,15 +2302,34 @@ fn terminal_menu_shows_agent_commands_and_prints_idle_lines_above_the_editor() {
     wait_terminal(&mut chat, &mut terminal, "> ");
     let menu_start = chat.text.len();
     terminal.write_all(b"/").unwrap();
-    wait_terminal(&mut chat, &mut terminal, "arrived while typing");
+    wait_terminal(&mut chat, &mut terminal, "Commands received");
+    wait_terminal(&mut chat, &mut terminal, "continue with another harness");
     let menu = &chat.text[menu_start..];
-    assert!(menu.contains("/web"), "{menu:?}");
-    assert!(menu.contains("search the web (query)"), "{menu:?}");
+    for name in [
+        "/web",
+        "/later",
+        "/attach",
+        "/resume",
+        "/rename",
+        "/permissions",
+        "arrived while typing",
+        "search the web",
+    ] {
+        assert!(!menu.contains(name), "{menu:?}");
+    }
+    for name in [
+        "/model",
+        "/new",
+        "/status",
+        "/quit",
+        "/sessions",
+        "/harness",
+    ] {
+        assert!(menu.contains(name), "{menu:?}");
+    }
     assert!(menu.contains("show session status"), "{menu:?}");
     assert!(!menu.contains("agent status"), "{menu:?}");
-    terminal.write_all(b"we\t").unwrap();
-    wait_terminal(&mut chat, &mut terminal, "\r\x1b[7C");
-    terminal.write_all(b"rust\r").unwrap();
+    terminal.write_all(b"web rust\r").unwrap();
     wait_terminal(&mut chat, &mut terminal, "Context compaction failed\r\n");
     wait_terminal(&mut chat, &mut terminal, "After\r\n");
     assert!(chat
@@ -2189,7 +2353,7 @@ fn terminal_menu_shows_agent_commands_and_prints_idle_lines_above_the_editor() {
         .filter(|request| request["method"] == "session/prompt")
         .map(|request| request["params"]["prompt"][0]["text"].clone())
         .collect::<Vec<_>>();
-    assert_eq!(prompts, ["/web rust", "/later"]);
+    assert_eq!(prompts, ["/web rust", "/la"]);
 }
 
 const ELICITATION_FORM: &str = r#"{"jsonrpc":"2.0","id":80,"method":"elicitation/create","params":{"sessionId":"test","mode":"form","message":"Setup details","requestedSchema":{"type":"object","properties":{"name":{"type":"string","title":"Name","description":"Your full name","minLength":2,"default":"Ada"},"count":{"type":"integer","title":"Count","minimum":1,"maximum":9},"ratio":{"type":"number","title":"Ratio"},"agree":{"type":"boolean","title":"Agree","default":true},"color":{"type":"string","title":"Color","oneOf":[{"const":"red","title":"Red","description":"warm"},{"const":"blue","title":"Blue","description":"cool"}]},"tags":{"type":"array","title":"Tags","items":{"type":"string","enum":["alpha","beta"]}}},"required":["name","count","agree","color"]}}}"#;
@@ -2298,6 +2462,16 @@ fn terminal_form_validates_reviews_and_sends_typed_answers() {
     terminal.write_all(b"/quit\r").unwrap();
     chat.wait_for_exit();
     assert!(!terminal_text(&chat).contains("timed out"));
+    assert_eq!(
+        program_states(&chat),
+        [
+            "idle",
+            "working",
+            "blocked:kind=question",
+            "working",
+            "done"
+        ]
+    );
 
     let requests = sent_requests(root.path());
     assert_eq!(
@@ -2361,7 +2535,12 @@ fn terminal_form_decline_escape_and_ctrl_c_answer_and_appear_in_history() {
     terminal.write_all(b"Form\r").unwrap();
     wait_terminal(&mut chat, &mut terminal, "Your full name");
     terminal.write_all(b"\x03").unwrap();
-    wait_terminal(&mut chat, &mut terminal, "Turn cancelled.\r\n");
+    // This adapter returns end_turn immediately after the form answer.
+    wait_terminal(
+        &mut chat,
+        &mut terminal,
+        "Turn finished before cancellation.\r\n",
+    );
     wait_terminal(&mut chat, &mut terminal, "> ");
     terminal.write_all(b"/quit\r").unwrap();
     chat.wait_for_exit();
@@ -2423,4 +2602,224 @@ fn piped_chat_rejects_forms() {
         .get("elicitation")
         .is_none());
     assert_eq!(answers(root.path(), 80)[0]["code"], -32602);
+}
+
+/// Keep the first prompt active until the test has observed the live editor.
+/// The handshake is explicit so the tests don't rely on machine timing.
+fn steering_agent(supported: bool) -> tempfile::TempDir {
+    let root = agent();
+    let adapter = root.path().join("bin/opencode");
+    let mut source = fs::read_to_string(&adapter).unwrap();
+    if supported {
+        source = source.replacen(
+            r#""result":{"agentCapabilities""#,
+            r#""result":{"protocolVersion":1,"_meta":{"steering":{"supported":true}},"agentCapabilities""#,
+            1,
+        );
+    }
+    let marker = r#"        *'"text":"Wait"'*)"#;
+    assert!(source.contains(marker));
+    let wait = r#"        *'"text":"Start work"'*)
+          printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"test","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"First chunk\n\n"}}}}'
+          if [ -f steering-enabled ]; then
+            IFS= read -r steer
+            printf '%s\n' "$steer" >> requests.jsonl
+            steer_id=$(printf '%s' "$steer" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+            if [ -f reject-steering ]; then
+              printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"Delivery unknown"}}\n' "$steer_id"
+            else
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"outcome":"injected"}}\n' "$steer_id"
+            fi
+          fi
+          i=0
+          while [ ! -f finish-turn ]; do
+            i=$((i + 1))
+            [ "$i" -lt 500 ] || exit 1
+            sleep 0.02
+          done
+          if [ -f steering-enabled ] && [ ! -f reject-steering ]; then
+            printf '%s\n' '{"jsonrpc":"2.0","id":97,"method":"session/request_permission","params":{"sessionId":"test","toolCall":{"toolCallId":"p","title":"review file"},"options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"}]}}'
+            IFS= read -r answer
+            printf '%s\n' "$answer" >> requests.jsonl
+          fi
+          printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"test","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Final chunk\n\n"}}}}'
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$response_id"
+          continue
+          ;;
+"#;
+    fs::write(
+        adapter,
+        source.replacen(marker, &format!("{wait}{marker}"), 1),
+    )
+    .unwrap();
+    if supported {
+        fs::write(root.path().join("steering-enabled"), "").unwrap();
+    }
+    root
+}
+
+#[test]
+fn terminal_steers_the_active_turn_and_returns_partial_input_to_the_prompt() {
+    let root = steering_agent(true);
+    let path = root.path().join(".agents/agent.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["permission_mode"] = "ask".into();
+    fs::write(path, config.to_string()).unwrap();
+    let (mut chat, mut terminal, _slave) = terminal_chat(root.path(), 80, 24);
+    wait_terminal(&mut chat, &mut terminal, "> ");
+    terminal.write_all(b"Start work\r").unwrap();
+    wait_terminal(&mut chat, &mut terminal, "First chunk\r\n");
+    terminal.write_all(b"/harness pi\r").unwrap();
+    wait_terminal(&mut chat, &mut terminal, "before switching harnesses.");
+    assert!(!fs::read_to_string(root.path().join("requests.jsonl"))
+        .unwrap()
+        .contains("/harness"));
+    terminal
+        .write_all(
+            b"\x1b]11;rgb:abc/def/123\x1b\\\x1b[200~use UK data\nonly\x1b[201~\runfinished draft",
+        )
+        .unwrap();
+    wait_terminal(&mut chat, &mut terminal, "unfinished draft");
+    fs::write(root.path().join("finish-turn"), "").unwrap();
+    // Only the permission menu may consume keys until it has an answer.
+    wait_terminal(&mut chat, &mut terminal, "allow once");
+    terminal.write_all(b"\x1b[B\r").unwrap();
+    wait_terminal(&mut chat, &mut terminal, "Final chunk\r\n");
+    wait_terminal(&mut chat, &mut terminal, "> unfinished draft");
+    assert_eq!(
+        program_states(&chat),
+        [
+            "idle",
+            "working",
+            "blocked:kind=permission",
+            "working",
+            "done"
+        ]
+    );
+    assert_eq!(answers(root.path(), 97)[0]["outcome"]["optionId"], "allow");
+    let requests = sent_requests(root.path());
+    let steer = requests
+        .iter()
+        .find(|request| request["method"] == "_session/steering")
+        .unwrap();
+    assert_eq!(steer["params"]["sessionId"], "test");
+    assert_eq!(steer["params"]["prompt"][0]["text"], "use UK data\nonly");
+    assert_eq!(
+        steer["params"]["_meta"]["steering"]["idleBehavior"],
+        "promptRequired"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r["method"] == "session/prompt")
+            .count(),
+        1
+    );
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.path().join(".agents/agent.json")).unwrap()).unwrap();
+    assert_eq!(config["draft"], "unfinished draft");
+    terminal.write_all(b"\x03/quit\r").unwrap();
+    chat.wait_for_exit();
+}
+
+#[test]
+fn terminal_queues_a_follow_up_on_adapters_without_steering() {
+    let root = steering_agent(false);
+    let (mut chat, mut terminal, _slave) = terminal_chat(root.path(), 80, 24);
+    wait_terminal(&mut chat, &mut terminal, "> ");
+    terminal.write_all(b"Start work\r").unwrap();
+    wait_terminal(&mut chat, &mut terminal, "First chunk\r\n");
+    terminal.write_all(b"follow up\rnew draft").unwrap();
+    wait_terminal(&mut chat, &mut terminal, "new draft");
+    fs::write(root.path().join("finish-turn"), "").unwrap();
+    wait_terminal(&mut chat, &mut terminal, "Final chunk\r\n");
+    wait_terminal(&mut chat, &mut terminal, "After\r\n");
+    wait_terminal(&mut chat, &mut terminal, "> new draft");
+    assert_eq!(program_states(&chat), ["idle", "working", "done"]);
+    terminal.write_all(b"\x03/quit\r").unwrap();
+    chat.wait_for_exit();
+    let requests = sent_requests(root.path());
+    assert!(requests.iter().all(|r| r["method"] != "_session/steering"));
+    let prompts: Vec<_> = requests
+        .iter()
+        .filter(|r| r["method"] == "session/prompt")
+        .map(|r| r["params"]["prompt"][0]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(prompts, ["Start work", "follow up"]);
+}
+
+#[test]
+fn terminal_keeps_ambiguous_steers_for_review_without_resending() {
+    let root = steering_agent(true);
+    fs::write(root.path().join("reject-steering"), "").unwrap();
+    let (mut chat, mut terminal, _slave) = terminal_chat(root.path(), 80, 24);
+    wait_terminal(&mut chat, &mut terminal, "> ");
+    terminal.write_all(b"Start work\r").unwrap();
+    wait_terminal(&mut chat, &mut terminal, "First chunk\r\n");
+    terminal.write_all(b"review this\r").unwrap();
+    wait_terminal(&mut chat, &mut terminal, "Steering was not confirmed");
+    fs::write(root.path().join("finish-turn"), "").unwrap();
+    wait_terminal(&mut chat, &mut terminal, "Final chunk\r\n");
+    wait_terminal(&mut chat, &mut terminal, "> review this");
+    terminal.write_all(b"\x03/quit\r").unwrap();
+    chat.wait_for_exit();
+    assert_eq!(
+        sent_requests(root.path())
+            .iter()
+            .filter(|r| r["method"] == "session/prompt")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn terminal_esc_and_ctrl_c_cancel_a_turn_without_discarding_unsubmitted_input() {
+    for key in [b'\x1b', b'\x03'] {
+        let root = agent();
+        let (mut chat, mut terminal, _slave) = terminal_chat(root.path(), 80, 24);
+        wait_terminal(&mut chat, &mut terminal, "> ");
+        terminal.write_all(b"Wait\r").unwrap();
+        wait_terminal(&mut chat, &mut terminal, "Waiting\r\n");
+        let start = chat.text.len();
+        terminal.write_all(b"still writing").unwrap();
+        wait_terminal(&mut chat, &mut terminal, "still writing");
+        assert!(!chat.text[start..].contains("\x1b]133;A"));
+        terminal.write_all(&[key]).unwrap();
+        wait_terminal(&mut chat, &mut terminal, "Turn cancelled.\r\n");
+        wait_terminal(&mut chat, &mut terminal, "> still writing");
+        assert_eq!(program_states(&chat), ["idle", "working", "idle"]);
+        terminal.write_all(b"\x03/quit\r").unwrap();
+        chat.wait_for_exit();
+        let requests = sent_requests(root.path());
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r["method"] == "session/cancel")
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn cancelling_returns_queued_input_to_the_editor() {
+    let root = agent();
+    let (mut chat, mut terminal, _slave) = terminal_chat(root.path(), 80, 24);
+    wait_terminal(&mut chat, &mut terminal, "> ");
+    terminal.write_all(b"Wait\r").unwrap();
+    wait_terminal(&mut chat, &mut terminal, "Waiting\r\n");
+    terminal.write_all(b"Hold this\r").unwrap();
+    wait_terminal(&mut chat, &mut terminal, "Queued for the next turn.");
+    terminal.write_all(b"\x03").unwrap();
+    wait_terminal(&mut chat, &mut terminal, "Turn cancelled.\r\n");
+    wait_terminal(&mut chat, &mut terminal, "> Hold this");
+    terminal.write_all(b"\x03/quit\r").unwrap();
+    chat.wait_for_exit();
+    assert_eq!(
+        sent_requests(root.path())
+            .iter()
+            .filter(|r| r["method"] == "session/prompt")
+            .count(),
+        1
+    );
 }

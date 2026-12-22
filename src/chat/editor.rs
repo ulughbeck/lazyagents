@@ -2,8 +2,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::commands::{menu, Command, MenuEntry};
-use crate::acp::AgentCommand;
+use super::commands::{Command, CommandSpec, COMMANDS};
 
 pub(super) enum Action {
     None,
@@ -16,7 +15,8 @@ pub(super) struct Editor {
     pub text: String,
     pub cursor: usize,
     pub selected: usize,
-    commands: Vec<MenuEntry>,
+    /// During a turn, Enter sends the exact text. Never expand a slash command.
+    pub steering: bool,
     dismissed: bool,
     revision: u64,
     history: Vec<String>,
@@ -48,7 +48,7 @@ impl Editor {
             cursor: text.len(),
             text,
             selected: 0,
-            commands: menu(&[]),
+            steering: false,
             dismissed: false,
             revision: 0,
             history_index: history.len(),
@@ -60,24 +60,16 @@ impl Editor {
         }
     }
 
-    /// Replaces the agent commands in the `/` menu.
-    pub fn set_agent_commands(&mut self, commands: &[AgentCommand]) {
-        let commands = menu(commands);
-        if commands != self.commands {
-            self.commands = commands;
-            self.selected = 0;
-        }
-    }
-
-    pub fn choices(&self) -> Vec<&MenuEntry> {
-        if self.search.is_some()
+    pub fn choices(&self) -> Vec<&'static CommandSpec> {
+        if self.steering
+            || self.search.is_some()
             || self.dismissed
             || !self.text.starts_with('/')
             || self.text.chars().any(char::is_whitespace)
         {
             return Vec::new();
         }
-        self.commands
+        COMMANDS
             .iter()
             .filter(|command| command.name.starts_with(&self.text))
             .collect()
@@ -251,13 +243,24 @@ impl Editor {
 
     pub fn prompt(&self) -> String {
         self.search.as_ref().map_or_else(
-            || "> ".into(),
+            || if self.steering { "↳ " } else { "> " }.into(),
             |search| {
                 let failed = if search.failed { "failed " } else { "" };
                 let direction = if search.reverse { "reverse" } else { "forward" };
                 format!("({failed}{direction}-i-search)`{}': ", search.query)
             },
         )
+    }
+
+    /// Restore unacknowledged submissions ahead of any unfinished typing.
+    pub fn restore(&mut self, text: String) {
+        self.search = None;
+        self.text = text;
+        self.cursor = self.text.len();
+        self.history_index = self.history.len();
+        self.saved_draft.clear();
+        self.undo.clear();
+        self.changed();
     }
 
     fn find_history(&mut self, advance: bool) {
@@ -376,7 +379,9 @@ impl Editor {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
-        if (key.code == Enter && alt) || (key.code == Char('j') && ctrl) {
+        if (key.code == Enter && (alt || key.modifiers.contains(KeyModifiers::SHIFT)))
+            || (key.code == Char('j') && ctrl)
+        {
             self.insert("\n");
             return Action::Redraw;
         }
@@ -501,7 +506,7 @@ impl Editor {
         let line = self
             .choices()
             .get(self.selected)
-            .map_or_else(|| self.text.clone(), |choice| choice.name.clone());
+            .map_or_else(|| self.text.clone(), |choice| choice.name.to_owned());
         if !line.trim().is_empty()
             && Command::parse(line.trim()).is_none()
             && self.history.last() != Some(&line)
@@ -643,9 +648,10 @@ mod tests {
     fn command_selection_dismissal_and_submission() {
         use KeyCode::*;
         let mut editor = Editor::new(vec![], "/".into());
-        assert_eq!(editor.choices().len(), 5);
+        let commands = &COMMANDS;
+        assert_eq!(editor.choices().len(), commands.len());
         key(&mut editor, Up, KeyModifiers::NONE);
-        assert_eq!(editor.submit(), "/quit");
+        assert_eq!(editor.submit(), commands.last().unwrap().name);
         editor.insert("/sta");
         key(&mut editor, Esc, KeyModifiers::NONE);
         assert!(editor.choices().is_empty());
@@ -686,7 +692,7 @@ mod tests {
         use KeyCode::*;
         for (prefix, select_next, expected) in [
             ("/", false, "/model"),
-            ("/", true, "/permissions"),
+            ("/", true, "/new"),
             ("/sta", false, "/status"),
         ] {
             let mut editor = Editor::new(vec![], prefix.into());
@@ -705,7 +711,13 @@ mod tests {
             assert_eq!(editor.text, prefix);
             assert_eq!(editor.cursor, prefix.len());
         }
-        let mut editor = Editor::new(vec![], "/sta".into());
+        let mut editor = Editor::new(vec![], "/har".into());
+        key(&mut editor, Tab, KeyModifiers::NONE);
+        assert_eq!(editor.text, "/harness ");
+        assert!(editor.choices().is_empty());
+        editor.insert("codex");
+        assert_eq!(editor.submit(), "/harness codex");
+        editor.insert("/sta");
         key(&mut editor, Tab, KeyModifiers::NONE);
         assert!(matches!(
             key(&mut editor, Enter, KeyModifiers::NONE),

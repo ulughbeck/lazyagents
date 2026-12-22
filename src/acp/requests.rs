@@ -1,12 +1,9 @@
-use std::path::Path;
-
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
 
 use super::{Client, Handler, PermissionRequest, StreamEvent, Updates};
-use crate::harness::Harness;
 use crate::permissions::{Mode, Store, REMEMBER};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -32,8 +29,30 @@ struct PermissionParams {
 }
 
 impl Client {
-    pub fn remember_permissions(&mut self, root: &Path, harness: &'static dyn Harness) {
-        self.permissions = Some(Store::new(root, harness));
+    pub(super) async fn approve_builtin<H: Handler>(
+        &self,
+        mut stream: tokio::net::UnixStream,
+        updates: &mut Updates<H>,
+    ) -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let Ok(call) = crate::mcp::approval::receive(&mut stream).await else {
+            return Ok(());
+        };
+        let title = format!("lazyagents.{}", call.name);
+        let request = PermissionRequest {
+            title: title.clone(),
+            tool_call: Some(json!({"name":title, "title":title, "rawInput":call.args})),
+            options: vec![PermissionOption {
+                id: "once".into(),
+                kind: "allow_once".into(),
+                label: "Allow once".into(),
+            }],
+            cancelled: false,
+        };
+        let allowed =
+            decide(self.permissions.as_ref(), &request, updates)?.as_deref() == Some("once");
+        let _ = stream.write_u8(u8::from(allowed)).await;
+        updates.event(StreamEvent::PermissionDecision { title, allowed })
     }
 
     pub(super) async fn handle_request<H: Handler>(
@@ -49,7 +68,7 @@ impl Client {
                 self.handle_permission(id, params, updates, cancelled)
                     .await
             }
-            "elicitation/create" => {
+            "elicitation/create" if self.elicitation || !self.capabilities.preview => {
                 self.handle_elicitation(id, params, updates, cancelled)
                     .await
             }
@@ -71,7 +90,7 @@ impl Client {
         updates: &mut Updates<H>,
         cancelled: bool,
     ) -> Result<()> {
-        let Ok(params) = serde_json::from_str::<PermissionParams>(params.get()) else {
+        let Ok(mut params) = serde_json::from_str::<PermissionParams>(params.get()) else {
             return self
                 .write(&json!({
                     "jsonrpc": "2.0",
@@ -80,6 +99,9 @@ impl Client {
                 }))
                 .await;
         };
+        if let Some(call) = &mut params.tool_call {
+            self.harness.normalize_tool(call);
+        }
         let request = PermissionRequest {
             title: params
                 .tool_call

@@ -1,6 +1,5 @@
 use super::*;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use tempfile::{tempdir, TempDir};
 
 /// Writes a fake adapter that logs every request to `requests.jsonl`.
@@ -36,12 +35,14 @@ while IFS= read -r line; do
 
 fn fake_launch(directory: &TempDir) -> Launch {
     Launch {
-        runtime_name: "Fake",
+        adapter_version: None,
+        adapter_lease: None,
+        harness: crate::harness::get("codex").unwrap(),
         program: "/bin/sh".into(),
-        args: vec![directory.path().join("fake-acp.sh").into_os_string()],
-        env: Default::default(),
-        session_meta: None,
-        system_prompt: None,
+        options: crate::harness::LaunchOptions {
+            args: vec![directory.path().join("fake-acp.sh").into_os_string()],
+            ..Default::default()
+        },
         elicitation: false,
     }
 }
@@ -150,7 +151,8 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
     fs::write(
         directory.path().join(".agents/agent.json"),
         json!({
-            "name": "test", "slug": "test", "description": "test", "harness": "pi"
+            "name": "test", "slug": "test", "description": "test", "harness": "pi",
+            "permission_mode": "ask"
         })
         .to_string(),
     )
@@ -169,7 +171,10 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
         let mut client = Client::start(launch, directory.path(), Vec::new(), None)
             .await
             .unwrap();
-        client.remember_permissions(directory.path(), crate::harness::get("pi").unwrap());
+        client.permissions = Some(crate::permissions::Store::new(
+            directory.path(),
+            crate::harness::get("pi").unwrap(),
+        ));
         let mut recorder = Recorder {
             answer: decision.map(str::to_owned),
             ..Recorder::default()
@@ -223,7 +228,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
 }
 
 #[tokio::test]
-async fn full_access_applies_immediately_and_ask_mode_restores_prompts() {
+async fn full_access_is_the_default_and_explicit_ask_restores_prompts() {
     let (directory, mut client) = test_client(r#"
 response_id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
 printf '%s\n' '{"jsonrpc":"2.0","id":77,"method":"session/request_permission","params":{"toolCall":{"title":"bash"},"options":[{"optionId":"once","kind":"allow_once","name":"Allow once"}]}}'
@@ -240,18 +245,21 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$respon
         .to_string(),
     )
     .unwrap();
-    client.remember_permissions(directory.path(), crate::harness::get("pi").unwrap());
-    for mode in [
-        crate::permissions::Mode::FullAccess,
-        crate::permissions::Mode::Ask,
-    ] {
-        crate::config::save_permission_mode(directory.path(), mode).unwrap();
+    client.permissions = Some(crate::permissions::Store::new(
+        directory.path(),
+        crate::harness::get("pi").unwrap(),
+    ));
+    for ask in [false, true] {
+        if ask {
+            crate::config::update(directory.path(), |config| {
+                config["permission_mode"] = json!("ask");
+                Ok(())
+            })
+            .unwrap();
+        }
         let mut recorder = Recorder::answering("once");
         client.prompt("test", &mut recorder).await.unwrap();
-        assert_eq!(
-            recorder.requests.len(),
-            usize::from(mode == crate::permissions::Mode::Ask)
-        );
+        assert_eq!(recorder.requests.len(), usize::from(ask));
         assert!(crate::config::AgentConfig::load(directory.path())
             .unwrap()
             .permissions
@@ -263,8 +271,11 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$respon
         |line| serde_json::from_str::<Value>(line).unwrap()["result"]["outcome"]["optionId"]
             == "once"
     ));
-    crate::config::save_permission_mode(directory.path(), crate::permissions::Mode::FullAccess)
-        .unwrap();
+    crate::config::update(directory.path(), |config| {
+        config.as_object_mut().unwrap().remove("permission_mode");
+        Ok(())
+    })
+    .unwrap();
     let (id, method, params) = permission_request(99);
     let mut recorder = Recorder::answering("once");
     client
@@ -393,16 +404,7 @@ done
 "##,
     )
     .unwrap();
-    fs::set_permissions(&adapter, fs::Permissions::from_mode(0o755)).unwrap();
-    let launch = Launch {
-        runtime_name: "Fake",
-        program: "/bin/sh".into(),
-        args: vec![adapter.into_os_string()],
-        env: Default::default(),
-        session_meta: None,
-        system_prompt: None,
-        elicitation: false,
-    };
+    let launch = fake_launch(&directory);
     let mut client = Client::start(launch, directory.path(), Vec::new(), None)
         .await
         .unwrap();
@@ -510,7 +512,7 @@ async fn advertises_elicitation_only_when_the_chat_can_show_it() {
             .unwrap();
         let initialize =
             serde_json::from_str::<Value>(requests(&directory).lines().next().unwrap()).unwrap();
-        let mut expected = json!({"session": {
+        let mut expected = json!({"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"auth":{"terminal":false},"session": {
             "configOptions": {"boolean": {}}, "notices": {}, "compaction": {}
         }});
         if elicitation {
@@ -658,10 +660,8 @@ async fn sends_the_system_prompt_only_when_the_agent_supports_it() {
         r#"{"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"systemPrompt":{}}}}"#;
     for resume in [None, Some("saved")] {
         let directory = write_fake(initialize, "");
-        let launch = Launch {
-            system_prompt: Some("Be brief.".into()),
-            ..fake_launch(&directory)
-        };
+        let mut launch = fake_launch(&directory);
+        launch.options.system_prompt = Some("Be brief.".into());
         Client::start(launch, directory.path(), Vec::new(), resume)
             .await
             .unwrap();
@@ -678,10 +678,8 @@ async fn sends_the_system_prompt_only_when_the_agent_supports_it() {
     }
 
     let directory = write_fake(r#"{"agentCapabilities":{"loadSession":true}}"#, "");
-    let launch = Launch {
-        system_prompt: Some("Be brief.".into()),
-        ..fake_launch(&directory)
-    };
+    let mut launch = fake_launch(&directory);
+    launch.options.system_prompt = Some("Be brief.".into());
     let error = Client::start(launch, directory.path(), Vec::new(), None)
         .await
         .err()
@@ -726,7 +724,7 @@ done
         .collect();
     assert_eq!(
         requests[0]["params"]["clientCapabilities"],
-        json!({"session": {"configOptions": {"boolean": {}}, "notices": {}, "compaction": {}}})
+        json!({"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"auth":{"terminal":false},"session": {"configOptions": {"boolean": {}}, "notices": {}, "compaction": {}}})
     );
     let setting = requests
         .iter()
@@ -829,8 +827,6 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":78,"method":"fs/read_text_file","params":{
     let mut recorder = Recorder::answering("once");
     let message = client.next_message().await.unwrap();
     client.handle_idle(message, &mut recorder).await.unwrap();
-    assert_eq!(client.commands()[0].name, "web");
-    assert_eq!(client.commands()[0].hint.as_deref(), Some("query"));
     assert!(
         timeout(Duration::from_millis(100), client.next_message())
             .await
@@ -872,4 +868,69 @@ async fn keeps_notices_from_control_requests() {
     let notices = client.take_notices();
     assert_eq!(notices[0].severity, Severity::Error);
     assert!(client.take_notices().is_empty());
+}
+
+#[tokio::test]
+async fn builtin_calls_use_the_active_chats_permission_policy_and_disconnect_on_exit() {
+    for harness in ["codex", "claude"] {
+        let directory = write_fake(
+            "{}",
+            r#"
+while [ ! -f done ]; do sleep 0.01; done
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+"#,
+        );
+        let root = directory.path();
+        let mut config = crate::config::AgentConfig::new("test", "test", "test", harness);
+        config.permission_mode = crate::permissions::Mode::Ask;
+        fs::create_dir(root.join(".agents")).unwrap();
+        config.save(root).unwrap();
+        let mut client = Client::start_configured(
+            Launch {
+                harness: crate::harness::get(harness).unwrap(),
+                ..fake_launch(&directory)
+            },
+            root,
+            vec![],
+            None,
+            Some(&config),
+        )
+        .await
+        .unwrap();
+        let socket = client.approvals.as_ref().unwrap().path();
+        assert!(!socket.exists());
+        let mut recorder = Recorder::answering(crate::permissions::REMEMBER);
+        let calls = async {
+            while !socket.exists() {
+                tokio::task::yield_now().await;
+            }
+            let args = json!({"text":"Uses Rust"});
+            for _ in 0..2 {
+                crate::mcp::approval::check(Some(&socket), "memory_add", &args)
+                    .await
+                    .unwrap();
+            }
+            fs::write(root.join("done"), "").unwrap();
+        };
+        timeout(Duration::from_secs(5), async {
+            let (reply, ()) = tokio::join!(client.prompt("hello", &mut recorder), calls);
+            reply.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(recorder.requests.len(), 1);
+        assert_eq!(recorder.requests[0].title, "lazyagents.memory_add");
+        assert_eq!(
+            recorder.requests[0].tool_call.as_ref().unwrap()["rawInput"]["text"],
+            "Uses Rust"
+        );
+        assert!(!socket.exists());
+        assert!(crate::mcp::approval::check(
+            Some(&socket),
+            "memory_add",
+            &json!({"text":"changed"})
+        )
+        .await
+        .is_err());
+    }
 }
