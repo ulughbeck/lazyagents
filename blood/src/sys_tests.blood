@@ -1,0 +1,46 @@
+namespace lazyagents
+
+test "spawns with pipes, its own group and a folder" {
+    provide { Sys } {
+        let p = spawn(Spawn { program: "sh", args: ["-c", "read x; echo \"$$x $$PWD\"; exec 3>&1; exit 3"], cwd: "/", input: .Pipe, output: .Pipe, group: true })?
+        write_raw(p.input, "hey\n")?
+        p.close_input()
+        let got = std.bytes.Bytes.new()
+        while read_raw(p.output, mut got)? > 0 { }
+        assert got.to_str()? == "hey /\n"
+        assert p.wait_until(now() + 1000 * MS)
+        assert p.exit is .Some(.Code(c)) && c == 3
+        p.close_pipes()
+    }
+}
+
+test "a probe stops at its limit and reads what is there" {
+    provide { Sys } {
+        assert probe_output(Spawn { program: "sh", args: ["-c", "echo hi"], output: .Pipe }, 2000 * MS) == .Some("hi\n")
+        assert probe_output(Spawn { program: "sleep", args: ["5"], output: .Pipe, group: true }, 50 * MS) == .None
+        assert probe_output(Spawn { program: "/no/such", args: [], output: .Pipe }, 50 * MS) == .None
+    }
+}
+
+test "files replace atomically and locks exclude" {
+    provide { Sys } {
+        let dir = std.r#test.TempDir.with_prefix("la")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.join("a.json")?
+        replace_file(p, "one", 0o600, true)?
+        replace_file(p, "two", 0o600, false)?
+        assert read_text(p)? == "two"
+        assert list_dir(dir.path())?.len() == 1
+        symlink(p, dir.join("link")?)?
+        assert is_file(dir.join("link")?) && is_symlink(dir.join("link")?) && !is_symlink(p)
+        let a = open_raw(p, 0, 0)?
+        let b = open_raw(p, 0, 0)?
+        assert flock_raw(a, .ExclusiveNonBlocking)?
+        assert !flock_raw(b, .ExclusiveNonBlocking)?
+        unlock_raw(a)
+        assert flock_raw(b, .ExclusiveNonBlocking)?
+        unlock_raw(b)
+        assert with_extension("/x/agent.json", "tmp") == "/x/agent.tmp"
+        assert below("/a", "/a/b/c") == .Some("b/c") && below("/a", "/ab").is_none()
+    }
+}

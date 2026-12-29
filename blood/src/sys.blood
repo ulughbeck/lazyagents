@@ -1,0 +1,397 @@
+/// Files, locks, child processes and readiness, over raw descriptors. One thread
+/// owns everything, so a descriptor is a plain number and `poll` is the only wait.
+namespace lazyagents
+
+pub layer Sys = { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.os.KqueueSys, std.os.EpollSys, Native, Ui.Live }
+
+extern service Native {
+    fn tcgetattr(fd: i32, mut mode: std.sys.TtyMode) -> i32 fails { std.os.Errno } = "tcgetattr"
+    fn tcsetattr(fd: i32, action: i32, mode: std.sys.TtyMode) -> i32 fails { std.os.Errno } = "tcsetattr"
+    fn cfmakeraw(mut mode: std.sys.TtyMode) = "cfmakeraw"
+    fn confstr(name: i32, mut buf: [u8]) -> u64 = "confstr"
+}
+
+/// The folder for temporary files: `$TMPDIR`, else the private one macOS gives each user.
+pub fn temp_dir() -> str needs { Sys } {
+    if env_full("TMPDIR") is .Some(t) { return t }
+    if std.os.macos() {
+        let buf: Vec<u8> = Vec.filled(1024, 0)
+        // _CS_DARWIN_USER_TEMP_DIR
+        let n = Native.confstr(65537, mut buf.items.slice_mut(0, 1024))
+        if n > 1 && n <= 1024 { return std.text.from_utf8_lossy(buf.view_of()[0..n - 1]) }
+    }
+    "/tmp"
+}
+
+// ---- output ----
+
+/// Writes to stdout at once. A closed pipe ends output, not the program's state.
+pub fn out(text: str) needs { std.os.Libc } { let _ = try std.os.write_raw_all(1, text) }
+pub fn eout(text: str) needs { std.os.Libc } { let _ = try std.os.write_raw_all(2, text) }
+pub fn eline(text: str) needs { std.os.Libc } { eout("$text\n") }
+pub fn oline(text: str) needs { std.os.Libc } { out("$text\n") }
+
+// ---- environment ----
+
+pub fn env(name: str) -> Option<str> needs { std.sys.Env } { std.sys.Env.var(name) }
+
+/// Set and not empty.
+pub fn env_full(name: str) -> Option<str> needs { std.sys.Env } { std.sys.Env.var_non_empty(name) }
+
+pub fn any_variable_set(names: [str]) -> bool needs { std.sys.Env } {
+    for n in names { if env_full(n).is_some() { return true } }
+    false
+}
+
+pub fn cwd() -> str needs { std.sys.Host } fails { Error } {
+    try { std.sys.Fs.resolve(".")? } catch { e => fail io_err(e, "could not read the current folder") }
+}
+
+// ---- paths ----
+
+pub fn pjoin(a: str, b: str) -> str {
+    if b.starts_with("/") { return b.clone() }
+    if a.ends_with("/") { "$a$b" } else { "$a/$b" }
+}
+
+pub fn pname(p: str) -> str { std.path.file_name(p) ?? "" }
+pub fn pparent(p: str) -> str { std.path.parent(p) ?? "" }
+
+/// Replaces the last extension, as Rust's `with_extension` does.
+pub fn with_extension(p: str, ext: str) -> str {
+    let name = pname(p)
+    let stem = name.clone()
+    let dot = name.rfind(".") ?? 0
+    if dot > 0 { stem = name[0..dot].clone() }
+    pjoin(pparent(p), "$stem.$ext")
+}
+
+/// `path` below `root`, or `.None`. Compares whole components.
+pub fn below(root: str, path: str) -> Option<str> {
+    if path == root { return .Some("") }
+    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    (try path.strip_prefix(prefix)).ok()
+}
+
+// ---- files ----
+
+/// Follows links. `std.sys.Fs.stat` does not, whatever its name says.
+pub fn stat_of(p: str) -> Option<std.sys.Stat> needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))).ok() }
+pub fn lstat_of(p: str) -> Option<std.sys.Stat> needs { std.sys.Fs } { (try std.sys.Fs.lstat(p)).ok() }
+pub fn is_file(p: str) -> bool needs { std.sys.Fs } { if stat_of(p) is .Some(s) { s.kind is .File } else { false } }
+pub fn is_dir(p: str) -> bool needs { std.sys.Fs } { if stat_of(p) is .Some(s) { s.kind is .Dir } else { false } }
+pub fn is_symlink(p: str) -> bool needs { std.sys.Fs } { if lstat_of(p) is .Some(s) { s.kind is .Symlink } else { false } }
+pub fn exists(p: str) -> bool needs { std.sys.Fs } { stat_of(p).is_some() }
+
+pub fn read_bytes(p: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.read(p)? } catch { e => fail io_err(e, "could not read $p") }
+}
+
+pub fn read_text(p: str) -> str needs { std.sys.Fs } fails { Error } {
+    let bytes = read_bytes(p)?
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail err("could not read $p: stream did not contain valid UTF-8") }
+}
+
+pub fn read_json(p: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let bytes = read_bytes(p)?
+    std.json.Value.parse_bytes(bytes) catch { e => fail err("$p: ${e.format()}") }
+}
+
+pub fn write_file(p: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.write(p, bytes.to_vec())? } catch { e => fail io_err(e, "could not write $p") }
+}
+
+pub fn mkdirs(p: str) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.make_dir_all(p)? } catch { e => fail io_err(e, "could not create $p") }
+}
+
+pub fn remove_file(p: str) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.remove(p)? } catch { e => fail io_err(e, "could not remove $p") }
+}
+
+pub fn remove_quiet(p: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(p) }
+pub fn remove_tree_quiet(p: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(p) }
+
+pub fn rename(from: str, to: str) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.rename(from, to)? } catch { e => fail io_err(e, "could not replace $to") }
+}
+
+pub fn symlink(target: str, link: str) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.symlink(target, link)? } catch { e => fail io_err(e, "could not link $target") }
+}
+
+pub fn resolve(p: str) -> str needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.resolve(p)? } catch { e => fail io_err(e, "could not resolve $p") }
+}
+
+/// Names in a folder. A missing folder is an error.
+pub fn list_dir(p: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.list(p)? } catch { e => fail io_err(e, "could not read $p") }
+}
+
+pub fn uuid7() -> str needs { std.sys.Random, std.sys.Clock } {
+    let made: Result<std.Uuid, std.os.Errno> = try std.Uuid.v7()
+    (made.ok() ?? std.Uuid.nil()).text()
+}
+
+/// Replaces `p` in one step, so a reader never sees a partly written file.
+pub fn replace_file(p: str, bytes: [u8], mode: u32, durable: bool) needs { Sys } fails { Error } {
+    let tmp = with_extension(p, "${uuid7()}.tmp")
+    let fd = open_raw(tmp, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, mode)?
+    let done: Result<(), Error> = try {
+        write_raw(fd, bytes)?
+        if durable { sync_raw(fd)? }
+        rename(tmp, p)?
+    }
+    close_raw(fd)
+    if done is .Err(e) {
+        remove_quiet(tmp)
+        fail Error { kind: e.kind, text: "could not write $p: ${e.text}" }
+    }
+}
+
+// ---- raw descriptors ----
+
+pub fn open_raw(p: str, flags: i32, mode: u32) -> i32 needs { std.os.Libc } fails { Error } {
+    try { std.os.into_raw(std.os.open(p, flags | std.os.O_CLOEXEC, mode)?) } catch { e => fail errno_err(e, "could not open $p") }
+}
+
+pub fn close_raw(fd: i32) needs { std.os.Libc } { if fd >= 0 { std.sys.close_raw(fd) } }
+
+pub fn write_raw(fd: i32, bytes: [u8]) needs { std.os.Libc } fails { Error } {
+    try { std.os.write_raw_all(fd, bytes)? } catch { e => fail errno_err(e, "could not write") }
+}
+
+pub fn sync_raw(fd: i32) needs { std.os.Libc } fails { Error } {
+    let f = std.os.from_raw(fd)
+    let done: Result<(), std.os.Errno> = try std.os.sync(f)
+    let _ = std.os.into_raw(move f)
+    if done is .Err(e) { fail errno_err(e, "could not save") }
+}
+
+/// Reads at most 64 KiB. 0 is the end.
+pub fn read_raw(fd: i32, mut into: std.bytes.Bytes) -> u64 needs { std.os.Libc } fails { Error } {
+    let f = std.os.from_raw(fd)
+    let got: Result<u64, std.os.Errno> = try into.read_from_fd_upto(f, 65_536)
+    let _ = std.os.into_raw(move f)
+    match got {
+        .Ok(n) => n
+        .Err(e) => fail errno_err(e, "could not read")
+    }
+}
+
+pub fn flock_raw(fd: i32, how: std.os.FlockMode) -> bool needs { std.os.Libc } fails { Error } {
+    let f = std.os.from_raw(fd)
+    let done: Result<(), std.os.Errno> = try std.os.flock(f, how)
+    let _ = std.os.into_raw(move f)
+    match done {
+        .Ok(_) => true
+        .Err(e) => if e.code == std.os.EAGAIN { false } else { fail errno_err(e, "could not lock") }
+    }
+}
+
+/// A forked child can hold a copy of the descriptor until exec, so release the lock itself.
+pub fn unlock_raw(fd: i32) needs { std.os.Libc } {
+    if fd < 0 { return }
+    let _ = try std.os.Libc.flock(fd, std.os.LOCK_UN)
+    close_raw(fd)
+}
+
+// ---- readiness ----
+
+pub fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+pub const MS: u64 = 1_000_000
+
+/// Waits until one of `fds` can be read. Negative descriptors are ignored. Gives
+/// whether each one is ready.
+pub fn wait_readable(fds: [i32], timeout_ns: u64) -> Vec<bool> needs { std.os.Libc } {
+    let batch = std.os.poll_batch(-1, 0)
+    for i in 0..fds.len() { batch.items[i] = std.os.PollFd { fd: fds[i], events: 1, revents: 0 } }
+    // Round up, so a deadline in the same millisecond does not spin.
+    let ms: i32 = std.num.min<u64>((timeout_ns + MS - 1) / MS, 60_000).to_i32()
+    let _ = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(fds.len()), ms)
+    [batch.items[i].revents != 0 for i in 0..fds.len()]
+}
+
+// ---- child processes ----
+
+@derive(Copy)
+pub enum Wire { Null, Pipe, Inherit }
+
+pub struct Spawn {
+    pub program: str
+    pub args: Vec<str>
+    pub cwd: str = ""
+    /// `NAME=value` entries that replace the inherited environment.
+    pub env: Option<Vec<str>> = .None
+    pub input: Wire = .Null
+    pub output: Wire = .Null
+    pub errors: Wire = .Null
+    /// Leads its own process group, so that a signal reaches its children too.
+    pub group: bool = false
+    /// Leads its own session and cannot take the terminal.
+    pub session: bool = false
+}
+
+pub struct Proc {
+    pub pid: i32
+    pub input: i32 = -1
+    pub output: i32 = -1
+    pub errors: i32 = -1
+    pub group: bool = false
+    pub exit: Option<std.sys.Exit> = .None
+}
+
+/// The inherited environment without the terminal's signing token.
+pub fn base_env() -> Vec<(str, str)> needs { std.sys.Env } {
+    let all = std.sys.Env.vars()
+    all.retain({ p => p.0 != "OSC7577_TOKEN" })
+    all
+}
+
+pub fn env_lines(vars: Vec<(str, str)>) -> Vec<str> { ["${v.0}=${v.1}" for v in vars] }
+
+fn pipe_pair() -> std.sys.PipePair needs { std.sys.ProcSys, std.os.Libc } fails { Error } {
+    let p = std.sys.PipePair { read: -1, write: -1 }
+    try { let _ = std.sys.ProcSys.pipe(mut p)? } catch { e => fail errno_err(e, "could not open a pipe") }
+    let _ = try std.os.Libc.fcntl(p.read, std.os.F_SETFD, std.os.FD_CLOEXEC)
+    let _ = try std.os.Libc.fcntl(p.write, std.os.F_SETFD, std.os.FD_CLOEXEC)
+    p
+}
+
+pub fn spawn(s: Spawn) -> Proc needs { Sys } fails { Error } {
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    let pr = Proc { pid: 0, group: s.group || s.session }
+    // The child's ends, closed here once it runs.
+    let theirs: Vec<i32> = []
+    let ends: [Wire; 3] = [s.input, s.output, s.errors]
+    for i in 0..3u64 {
+        let target = i.to_i32()
+        match ends[i] {
+            .Inherit => { let _ = std.sys.ProcSys.actions_dup(mut actions, target, target) }
+            .Null => { let _ = std.sys.ProcSys.actions_open(mut actions, target, "/dev/null", std.os.O_RDWR, 0) }
+            .Pipe => {
+                let p = pipe_pair()?
+                let (mine, child) = if i == 0 { (p.write, p.read) } else { (p.read, p.write) }
+                let _ = std.sys.ProcSys.actions_dup(mut actions, child, target)
+                theirs.push(child)
+                if i == 0 { pr.input = mine } else if i == 1 { pr.output = mine } else { pr.errors = mine }
+            }
+        }
+    }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let _ = std.sys.ProcSys.attrs_init(mut attrs)
+    // The child must not inherit an ignored SIGINT from an open signal watcher.
+    let flags: i16 = std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK
+    if s.session { flags = flags | std.sys.SPAWN_SETSID } else if s.group { flags = flags | std.sys.SPAWN_SETPGROUP }
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, flags)
+    if s.group && !s.session { let _ = std.sys.ProcSys.attrs_pgroup(mut attrs, 0) }
+    let defaults = std.sys.SigSet { words: [0; 16] }
+    defaults.words[0] = (1u64 << 1) | (1u64 << 12)
+    let _ = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut defaults)
+    let mask = std.sys.SigSet { words: [0; 16] }
+    let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut mask)
+    let argv: Vec<str> = [s.program.clone()]
+    argv.append_cloned(s.args)
+    let envp = if s.env is .Some(e) { e.clone() } else { env_lines(base_env()) }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let started: Result<(), std.os.Errno> = try {
+        if !s.cwd.is_empty() {
+            let moved = std.sys.actions_dir(mut actions, s.cwd)
+            if moved != 0 { fail std.os.Errno { code: moved } }
+        }
+        // posix_spawn gives its error as the result and leaves errno alone.
+        let code = std.sys.ProcSys.spawn_attrs(mut pid, s.program, .Some(actions), .Some(attrs), argv, envp)?
+        if code != 0 { fail std.os.Errno { code } }
+    }
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    for fd in theirs { close_raw(fd) }
+    if started is .Err(e) {
+        close_raw(pr.input)
+        close_raw(pr.output)
+        close_raw(pr.errors)
+        fail errno_err(e, "could not start ${s.program}")
+    }
+    pr.pid = pid.value
+    pr
+}
+
+/// Reaps the child when it has ended.
+pub fn Proc.poll_exit(mut p: Proc) -> bool needs { std.sys.ProcSys } {
+    if p.exit.is_some() { return true }
+    let st = std.sys.SpawnStatus { value: 0 }
+    let got: Result<i32, std.os.Errno> = try std.sys.ProcSys.wait(p.pid, mut st, std.sys.WNOHANG)
+    match got {
+        .Ok(n) => if n == p.pid { p.exit = .Some(std.sys.wait_exit(st.value)) }
+        .Err(e) => if e.code != std.os.EINTR { p.exit = .Some(.Unknown) }
+    }
+    p.exit.is_some()
+}
+
+pub fn Proc.wait_until(mut p: Proc, deadline: u64) -> bool needs { Sys } {
+    while !p.poll_exit() {
+        if now() >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    true
+}
+
+pub fn Proc.signal(p: Proc, sig: i32) needs { std.sys.ProcSys } {
+    if p.pid <= 0 || (p.exit.is_some() && !p.group) { return }
+    let _ = std.sys.ProcSys.kill(if p.group { -p.pid } else { p.pid }, sig)
+}
+
+pub fn Proc.kill_wait(mut p: Proc) needs { Sys } {
+    p.signal(9)
+    let _ = p.wait_until(now() + 5_000 * MS)
+}
+
+pub fn Proc.close_input(mut p: Proc) needs { std.os.Libc } { close_raw(p.input); p.input = -1 }
+
+pub fn Proc.close_pipes(mut p: Proc) needs { std.os.Libc } {
+    p.close_input()
+    close_raw(p.output)
+    close_raw(p.errors)
+    p.output = -1
+    p.errors = -1
+}
+
+pub fn Proc.succeeded(p: Proc) -> bool { p.exit is .Some(.Code(c)) && c == 0 }
+
+/// How Rust's `ExitStatus` prints.
+pub fn exit_text(e: Option<std.sys.Exit>) -> str {
+    match e {
+        .Some(.Code(c)) => "exit status: $c"
+        .Some(.Signal(n)) => "signal: $n"
+        _ => "an unknown status"
+    }
+}
+
+/// Runs a short command and gives its stdout, or `.None` when it cannot start or
+/// takes longer than `limit_ns`. Shell startup can leave a background process
+/// holding the pipe, so reading ends when the command itself does.
+pub fn probe_output(s: Spawn, limit_ns: u64) -> Option<str> needs { Sys } {
+    let started: Result<Proc, Error> = try spawn(s)
+    let .Ok(p) = move started else { return .None }
+    let deadline = now() + limit_ns
+    let got = std.bytes.Bytes.new()
+    let open = true
+    loop {
+        let ended = p.poll_exit()
+        while open && wait_readable([p.output], if ended { 0 } else { 5 * MS })[0] {
+            if (read_raw(p.output, mut got) ?? 0) == 0 { open = false }
+        }
+        if ended { break }
+        if now() >= deadline {
+            p.kill_wait()
+            p.close_pipes()
+            return .None
+        }
+        if !open { std.sys.Clock.sleep(std.time.millis(1)) }
+        continue
+    }
+    p.close_pipes()
+    .Some(std.text.from_utf8_lossy(got))
+}

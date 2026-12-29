@@ -1,0 +1,155 @@
+/// Small helpers over `std.json.Value`. Adapters send loosely shaped JSON, so a
+/// missing field and a field of the wrong type read the same way.
+namespace lazyagents
+
+pub fn jstr(s: str) -> std.json.Value { .Str(s.clone()) }
+pub fn jbool(b: bool) -> std.json.Value { .Bool(b) }
+pub fn jnum(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+
+/// Builds an object without copying the values.
+pub struct Fields {
+    keys: Vec<str>
+    values: Vec<std.json.Value>
+}
+
+pub fn Fields.new() -> Fields { Fields { keys: [], values: [] } }
+
+pub fn Fields.add(mut f: Fields, key: str, move value: std.json.Value) {
+    f.keys.push(key.clone())
+    f.values.push(move value)
+}
+
+pub fn Fields.finish(move f: Fields) -> std.json.Value {
+    let Fields { keys, values } = move f
+    let Vec { items: k } = move keys
+    let Vec { items: v } = move values
+    .Object { keys: move k, values: move v }
+}
+
+pub fn jobj(move pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let f = Fields.new()
+    for p in move pairs {
+        let (k, v) = move p
+        f.add(k, move v)
+    }
+    Fields.finish(move f)
+}
+
+pub fn jlist(move list: Vec<std.json.Value>) -> std.json.Value {
+    let Vec { items } = move list
+    .List { items: move items }
+}
+
+pub fn jstrs(items: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for s in items { out.push(jstr(s)) }
+    jlist(move out)
+}
+
+pub fn jopt(s: Option<str>) -> std.json.Value { if s is .Some(t) { jstr(t) } else { .Null } }
+
+pub fn jparse(text: str) -> Option<std.json.Value> { (try std.json.Value.parse(text)).ok() }
+
+/// Follows object keys.
+pub fn dig(v: std.json.Value, path: [str]) -> Option<view std.json.Value> {
+    let cur: view std.json.Value = v
+    for key in path {
+        let .Some(next) = cur.get_view(key) else { return .None }
+        cur = next
+    }
+    .Some(cur)
+}
+
+pub fn dig_str(v: std.json.Value, path: [str]) -> Option<str> {
+    let .Some(x) = dig(v, path) else { return .None }
+    x.as_str()
+}
+
+pub fn text_at(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_str()
+}
+
+pub fn u64_at(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_u64()
+}
+
+pub fn is_obj(v: std.json.Value, path: [str]) -> bool { if dig(v, path) is .Some(x) { x.is_object() } else { false } }
+
+pub fn is_true(v: std.json.Value, path: [str]) -> bool { if dig(v, path) is .Some(x) { x.as_bool() == .Some(true) } else { false } }
+
+pub fn str_is(v: std.json.Value, key: str, want: str) -> bool {
+    if v.get_view(key) is .Some(x) && x.as_str_view() is .Some(s) { return s == want }
+    false
+}
+
+/// Sets `key`, in place when it exists.
+pub fn put(mut v: std.json.Value, key: str, move value: std.json.Value) {
+    let old = std.mem.replace(mut v, std.json.Value.Null)
+    let f = Fields.new()
+    let done = false
+    if move old is .Object { keys, values } {
+        let ks = Vec { items: move keys }
+        let vs = Vec { items: move values }
+        done = ks.contains(key)
+        f = Fields { keys: move ks, values: move vs }
+    }
+    if done {
+        let at = f.keys.find_index({ k => k == key }) ?? 0
+        f.values[at] = move value
+    } else { f.add(key, move value) }
+    v = Fields.finish(move f)
+}
+
+pub fn drop_key(mut v: std.json.Value, key: str) {
+    let old = std.mem.replace(mut v, std.json.Value.Null)
+    match move old {
+        .Object { keys, values } => {
+            let ks = Vec { items: move keys }
+            let vs = Vec { items: move values }
+            while ks.find_index({ k => k == key }) is .Some(at) {
+                let _ = try ks.remove(at)
+                let _ = try vs.remove(at)
+            }
+            v = Fields.finish(Fields { keys: move ks, values: move vs })
+        }
+        other => v = move other
+    }
+}
+
+/// The members of an object, or nothing.
+pub fn members(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if v is .Object { keys, values } { for i in 0..keys.len() { out.push((keys[i].clone(), values[i].clone())) } }
+    out
+}
+
+/// The elements of an array, or nothing.
+pub fn elems(v: Option<view std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .Some(x) && x is .List { items } { for i in 0..items.len() { out.push(items[i].clone()) } }
+    out
+}
+
+/// An empty object, array or string, or null: what adapters send for "nothing".
+pub fn is_blank(v: std.json.Value) -> bool {
+    match v {
+        .Null => true
+        .Str(s) => s.is_empty()
+        .List { items } => items.len() == 0
+        .Object { keys, .. } => keys.len() == 0
+        _ => false
+    }
+}
+
+test "put replaces in place and appends" {
+    let v = std.json.Value.parse("{\"a\":1,\"b\":2}")?
+    put(mut v, "a", jnum(9))
+    put(mut v, "c", jstr("x"))
+    assert v.encode() == "{\"a\":9,\"b\":2,\"c\":\"x\"}"
+    drop_key(mut v, "b")
+    assert v.encode() == "{\"a\":9,\"c\":\"x\"}"
+    assert dig_str(v, ["c"]) == .Some("x")
+    assert dig(v, ["c", "d"]).is_none()
+}

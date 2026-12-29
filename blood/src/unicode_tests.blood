@@ -1,0 +1,72 @@
+/// Cutting text inside a character stops the program, so this runs everything that slices text over
+/// mixed scripts, quotes, emoji and Markdown.
+namespace lazyagents
+
+const PIECES: [str; 46] = [
+    "“hello”", "‘x’", "—", "→ next", "• item", "…", "« да »", "Привет,", "日本語", "(日本)", "[\"ü\"]", "🎉", "👩‍👩‍👧‍👦",
+    "e\u{301}", "“notes.md”", "→notes.md", "/ü/ö.txt", "https://ex.com/ü?q=“a”", "(https://ex.com).", "`ко“д`", "**жир**",
+    "[лин](notes.md)", "\n", "\n\n", "\n- ", "\n1. ", "\n## ", "\n> ", "\n```ü\n", "\n```\n", "\n| ä | b |\n", "\n|---|---|\n",
+    "| “ | 日 |", "\"", "'", "(", "“", "\u{a0}", "\u{200b}", "\u{feff}", "word", "\t", "\\", " ", "@ü.", "|",
+]
+
+priv fn next_random(mut state: u64) -> u64 {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    state
+}
+
+priv fn random_text(mut state: u64) -> str {
+    let s = ""
+    for _ in 0..next_random(mut state) % 24 + 1 {
+        s.push(PIECES[next_random(mut state) % PIECES.len()])
+        if next_random(mut state) % 2 == 0 { s.push(" ") }
+    }
+    s
+}
+
+test "no text is cut inside a character" {
+    provide { Sys } {
+        Ui.set_features(Features { known: true })
+        let seed: u64 = 0x9e3779b97f4a7c15
+        for _ in 0..3000 {
+            let s = random_text(mut seed)
+            let width = next_random(mut seed) % 40 + 1
+            for w in s.split_whitespace() { let _ = trim_word(w) }
+            let _ = auto_links(s)
+            let _ = md_render(s, true)
+            let _ = md_preview(s)
+            let _ = compact(s, width)
+            assert s.starts_with(fit(s, width)) && s.starts_with(first_chars(s, width))
+            let _ = rows_of(s, width)
+            let _ = cells_of(s)
+            let _ = text_lines(s)
+            let _ = shell_words(s)
+            let _ = sensitive(s)
+            let _ = mentions(s)
+            let _ = tool_title(s, .Some("execute"), .Some(jobj([("command", jstr(s))])))
+            let _ = value_view(jobj([(s.clone(), jstr(s)), ("output", jstr(s))]))
+            let _ = try skill_parse("---\nname: ü\n---\n$s")
+            if s.len() > 40 { let _ = ends_of(s, 16) }
+
+            let stream = StreamBuffer {}
+            let e = Editor.new([s.clone()], s)
+            for k in [terminal.KEY_LEFT, terminal.KEY_BACKSPACE, terminal.KEY_UP, terminal.KEY_DOWN, terminal.KEY_RIGHT, terminal.KEY_DELETE] {
+                let _ = stream.push(first_chars(s, k.to_u64() % 7), true)
+                let _ = stream.push(s, true)
+                let _ = e.key(Key { code: k, alt: next_random(mut seed) % 2 == 0 })
+                e.insert(first_chars(s, 2))
+                e.transpose()
+                assert e.text.is_char_boundary(e.cursor)
+                let _ = wrap(e.text, width, e.cursor)
+            }
+        }
+    }
+}
+
+test "bare addresses stay as written" {
+    provide { Sys } {
+        assert md_render("See https://ex.com/a.", false) == "See https://ex.com/a.\n"
+        assert md_render("See <https://ex.com/a>.", false) == "See [https://ex.com/a](https://ex.com/a).\n"
+    }
+}

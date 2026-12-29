@@ -1,0 +1,868 @@
+/// The client side of one ACP connection to an agent process.
+///
+/// `protocol.Peer` frames JSON-RPC, and the `protocol.v1` and `protocol.v2` types encode every standard request.
+/// What adapters send is read leniently: they disagree on shapes, and one odd update must not
+/// stop a turn. Chat waits for the keyboard at the same time, so it owns the descriptors itself.
+namespace lazyagents
+
+const REQUEST_LIMIT: u64 = 30_000 * MS
+const CANCEL_LIMIT: u64 = 5_000 * MS
+
+/// What the agent supports, from its `initialize` result. A field with an unexpected shape means
+/// that the agent does not support it.
+pub struct Capabilities {
+    pub preview: bool = false
+    pub steering: bool = false
+    pub options: bool = false
+    pub image: bool = false
+    pub embedded: bool = false
+    load: bool = false
+    resume: bool = false
+    close: bool = false
+    system_prompt: bool = false
+}
+
+pub fn Capabilities.v2(r: std.json.Value) -> Capabilities fails { Error } {
+    ensure(is_obj(r, ["capabilities", "session"]), "ACP v2 agent has no session capability")?
+    Capabilities {
+        preview: true, steering: true, resume: true, close: true,
+        system_prompt: is_obj(r, ["capabilities", "session", "systemPrompt"]), options: is_obj(r, ["capabilities", "session", "options"]),
+        image: is_obj(r, ["capabilities", "session", "prompt", "image"]), embedded: is_obj(r, ["capabilities", "session", "prompt", "embeddedContext"]),
+    }
+}
+
+pub fn Capabilities.v1(r: std.json.Value) -> Capabilities fails { Error } {
+    // Agents that omit the version are treated as version 1.
+    if r.get_view("protocolVersion") is .Some(v) && !v.is_null() && v.as_u64() != .Some(1) {
+        fail err("the agent uses ACP protocol version ${v.encode()}, but lazyagents supports only version 1")
+    }
+    Capabilities {
+        steering: is_true(r, ["_meta", "steering", "supported"]),
+        options: is_obj(r, ["agentCapabilities", "sessionCapabilities", "options"]),
+        image: is_true(r, ["agentCapabilities", "promptCapabilities", "image"]),
+        embedded: is_true(r, ["agentCapabilities", "promptCapabilities", "embeddedContext"]),
+        load: is_true(r, ["agentCapabilities", "loadSession"]),
+        resume: is_obj(r, ["agentCapabilities", "sessionCapabilities", "resume"]),
+        close: is_obj(r, ["agentCapabilities", "sessionCapabilities", "close"]),
+        system_prompt: is_obj(r, ["agentCapabilities", "sessionCapabilities", "systemPrompt"]),
+    }
+}
+
+/// The method that continues a saved session.
+pub fn Capabilities.continuation(c: Capabilities) -> Option<str> {
+    if c.resume { .Some("session/resume") } else if c.load { .Some("session/load") } else { .None }
+}
+
+/// Converts updates into events for one request.
+pub struct Updates {
+    /// Images already shown. V2 may repeat a chunk in the final message.
+    images: Vec<u64> = []
+    /// Text held back because it may start a citation.
+    held: str = ""
+    pub answer: str = ""
+}
+
+const CITE: str = "\u{e200}cite\u{e202}"
+const CITE_END: str = "\u{e201}"
+
+/// Drops citation markers, which can be split across chunks.
+pub fn Updates.uncite(mut u: Updates, chunk: str) -> str {
+    let rest = "${u.held}$chunk"
+    u.held = ""
+    let out = ""
+    loop {
+        if cut(rest, CITE) is .Some(p) {
+            out.push(p.0)
+            if cut(p.1, CITE_END) is .Some(q) { rest = q.1.clone(); continue }
+            u.held = "$CITE${p.1}"
+            return out
+        }
+        let keep: u64 = 0
+        for n in 1..CITE.len() { if CITE.is_char_boundary(n) && rest.ends_with(CITE[0..n]) { keep = n } }
+        out.push(rest[0..rest.len() - keep])
+        u.held = rest[rest.len() - keep..rest.len()].clone()
+        return out
+    }
+}
+
+/// The lifecycle of one prompt. An ACP v1 response ends a turn. In v2 it only acknowledges
+/// insertion, so keep reading until the session goes idle.
+pub struct Turn {
+    pub active: bool = false
+    pub idle: Option<std.json.Value> = .None
+    pub acknowledged: bool = false
+    pub monitor: Option<Monitor> = .None
+    pub provider_error: Option<str> = .None
+    pub steer: Option<(i64, str)> = .None
+    pub waiting: Vec<str> = []
+}
+
+pub struct Usage {
+    pub input: Option<u64>
+    pub output: Option<u64>
+    pub total: Option<u64>
+}
+
+pub struct ContextUsage {
+    pub used: u64
+    pub size: u64
+    pub cost: Option<(f64, str)>
+}
+
+pub struct Client {
+    pub proc: Proc
+    peer: lazyagents.protocol.Peer
+    /// The agent closed its stdout.
+    ended: bool
+    pub harness: Harness
+    pub adapter_version: Option<str>
+    /// A shared lock on the adapter release.
+    lease: i32
+    pub instruction_hash: Option<str>
+    cwd: str
+    pub usage: Option<Usage>
+    pub title: Option<str>
+    pub context: Option<ContextUsage>
+    pub caps: Capabilities
+    /// Saved approvals apply.
+    pub ruled: bool
+    /// The folder of the approval socket.
+    approvals: Option<str>
+    /// Forms were advertised in `initialize`.
+    elicitation: bool
+    pub pending: Option<i64>
+    pub turn: Turn
+    /// Upserts can repeat text already displayed by chunks.
+    messages: Map<str, str>
+    children: Map<str, str>
+    pub session: str
+    pub options: Vec<ConfigOption>
+    /// The last error of each compaction, and whether it ended.
+    compactions: Map<str, (Option<str>, bool)>
+    closed: bool
+    diagnostics: Vec<str>
+    stderr: std.bytes.Bytes
+}
+
+pub fn Client.version(c: Client) -> u64 { if c.caps.preview { 2 } else { 1 } }
+pub fn Client.diagnostics(c: Client) -> Vec<str> { c.diagnostics.clone() }
+
+pub fn Client.config_label(c: Client, kind: OptionKind) -> str { if find_option(c.options, kind) is .Some(o) { o.current_label() } else { "default" } }
+
+pub fn Client.option_value(c: Client, k: OptionKind) -> Option<str> { if find_option(c.options, k) is .Some(o) { .Some(value_text(o.value)) } else { .None } }
+
+pub fn Client.settings(c: Client) -> ModelSettings {
+    let extra = [(o.id.clone(), o.value.clone()) for o in extra_options(c.options)]
+    sort_pairs(mut extra)
+    ModelSettings { model: c.option_value(.Model), thinking: c.option_value(.Thinking), extra }
+}
+
+// ---- the process ----
+
+pub fn client_spawn(l: Launch, cwd: str) -> Client needs { Sys } fails { Error } {
+    let vars = base_env()
+    vars.retain({ v => !l.remove_env.contains(v.0) && !l.env.any({ e => e.0 == v.0 }) })
+    for e in l.env { vars.push(e.clone()) }
+    let proc = spawn(Spawn {
+        program: l.program.clone(), args: l.args.clone(), cwd: cwd.clone(), env: .Some(env_lines(vars)),
+        input: .Pipe, output: .Pipe, errors: .Pipe, group: true,
+    }) catch { e => fail e.context("could not start ACP runtime at ${l.program}") }
+    Client {
+        proc, peer: lazyagents.protocol.Peer.new(), ended: false, harness: l.harness, adapter_version: l.adapter_version.clone(), lease: -1, instruction_hash: .None,
+        cwd: cwd.clone(), usage: .None, title: .None, context: .None, caps: Capabilities {}, ruled: false, approvals: .None, elicitation: l.elicitation,
+        pending: .None, turn: Turn {}, messages: Map.new(), children: Map.new(), session: "", options: [], compactions: Map.new(), closed: false,
+        diagnostics: [], stderr: std.bytes.Bytes.new(),
+    }
+}
+
+/// Ends the process and everything it started.
+pub fn Client.kill(mut c: Client) needs { Sys } {
+    if c.closed { return }
+    c.closed = true
+    c.proc.kill_wait()
+    c.release()
+}
+
+pub fn Client.release(mut c: Client) needs { Sys } {
+    c.proc.close_pipes()
+    unlock_raw(c.lease)
+    c.lease = -1
+    if c.approvals is .Some(d) { remove_tree_quiet(d) }
+    c.approvals = .None
+}
+
+pub fn Client.close(mut c: Client, mut a: App) needs { Sys } {
+    if c.closed { return }
+    if !c.session.is_empty() && c.caps.close {
+        let params = jobj([("sessionId", jstr(c.session))])
+        let _ = try a.request_within(mut c, "session/close", params, 2_000 * MS)
+    }
+    c.closed = true
+    c.proc.close_input()
+    c.proc.signal(std.os.SIGTERM)
+    if !c.proc.wait_until(now() + 2_000 * MS) { c.proc.kill_wait() }
+    c.release()
+}
+
+// ---- messages ----
+
+pub fn Client.flush(mut c: Client) needs { std.os.Libc } fails { Error } {
+    if c.peer.output.len() == 0 { return }
+    let bytes = std.mem.replace(mut c.peer.output, std.bytes.Bytes.new())
+    write_raw(c.proc.input, bytes) catch { e => fail e.context("the ACP adapter does not take messages") }
+}
+
+priv fn queue<T: std.Json>(mut p: lazyagents.protocol.Peer, method: str, raw: str) -> i64 fails { std.json.Bad } {
+    if p.request(method, std.json.decode<T>(raw)?) is .Int(id) { id } else { 0 }
+}
+
+/// Sends a request. Every standard one passes through the schema's own types, so a malformed one
+/// never leaves. Extensions keep their own shape.
+pub fn Client.send(mut c: Client, method: str, params: std.json.Value) -> i64 needs { std.os.Libc } fails { Error } {
+    let raw = params.encode()
+    let sent: Result<i64, std.json.Bad> = try {
+        if c.caps.preview {
+            match method {
+                "initialize" => queue<lazyagents.protocol.v2.InitializeRequest>(mut c.peer, method, raw)?
+                "session/new" => queue<lazyagents.protocol.v2.NewSessionRequest>(mut c.peer, method, raw)?
+                "session/resume" => queue<lazyagents.protocol.v2.ResumeSessionRequest>(mut c.peer, method, raw)?
+                "session/options" => queue<lazyagents.protocol.v2.SessionOptionsRequest>(mut c.peer, method, raw)?
+                "session/set_config_option" => queue<lazyagents.protocol.v2.SetSessionConfigOptionRequest>(mut c.peer, method, raw)?
+                "session/prompt" => queue<lazyagents.protocol.v2.PromptRequest>(mut c.peer, method, raw)?
+                "session/close" => queue<lazyagents.protocol.v2.CloseSessionRequest>(mut c.peer, method, raw)?
+                _ => queue<std.json.Value>(mut c.peer, method, raw)?
+            }
+        } else {
+            match method {
+                "initialize" => queue<lazyagents.protocol.v1.InitializeRequest>(mut c.peer, method, raw)?
+                "session/new" => queue<lazyagents.protocol.v1.NewSessionRequest>(mut c.peer, method, raw)?
+                "session/resume" => queue<lazyagents.protocol.v1.ResumeSessionRequest>(mut c.peer, method, raw)?
+                "session/load" => queue<lazyagents.protocol.v1.LoadSessionRequest>(mut c.peer, method, raw)?
+                "session/options" => queue<lazyagents.protocol.v1.SessionOptionsRequest>(mut c.peer, method, raw)?
+                "session/set_config_option" => queue<lazyagents.protocol.v1.SetSessionConfigOptionRequest>(mut c.peer, method, raw)?
+                "session/prompt" => queue<lazyagents.protocol.v1.PromptRequest>(mut c.peer, method, raw)?
+                "session/close" => queue<lazyagents.protocol.v1.CloseSessionRequest>(mut c.peer, method, raw)?
+                _ => queue<std.json.Value>(mut c.peer, method, raw)?
+            }
+        }
+    }
+    match sent {
+        .Ok(id) => { c.flush()?; id }
+        .Err(e) => fail err("could not encode ACP $method: ${e.format()}")
+    }
+}
+
+pub fn Client.answer(mut c: Client, id: jsonrpc.Id, result: std.json.Value) needs { std.os.Libc } fails { Error } {
+    c.peer.respond(id, result)
+    c.flush()?
+}
+
+pub fn Client.reject(mut c: Client, id: jsonrpc.Id, code: i32, message: str) needs { std.os.Libc } fails { Error } {
+    c.peer.reject(id, jsonrpc.RpcError { code, message: message.clone() })
+    c.flush()?
+}
+
+/// Reads what has arrived on stderr and keeps the last 50 lines.
+pub fn Client.read_errors(mut c: Client) needs { Sys } {
+    if (read_raw(c.proc.errors, mut c.stderr) ?? 0) == 0 { close_raw(c.proc.errors); c.proc.errors = -1 }
+    let text = std.text.from_utf8_lossy(c.stderr)
+    let end = if (try text.rfind("\n")).ok() is .Some(i) { i + 1 } else { return }
+    for l in text_lines(text[0..end]) { c.diagnostics.push(l.clone()) }
+    if c.diagnostics.len() > 50 { c.diagnostics = c.diagnostics.view_of()[c.diagnostics.len() - 50..c.diagnostics.len()].to_vec() }
+    c.stderr.clear()
+    c.stderr.push_str(text[end..text.len()])
+}
+
+/// The next message. `.None` when `until` passes, `extra` is readable or, with `keys`, input or a
+/// signal arrived.
+pub fn App.receive(mut a: App, mut c: Client, until: u64, extra: i32, keys: bool) -> Option<jsonrpc.Message> needs { Sys } fails { Error } {
+    loop {
+        if c.peer.next() is .Some(m) { return .Some(m) }
+        // Broken lines are answered with an error.
+        c.flush()?
+        if c.ended {
+            let _ = c.proc.wait_until(now() + 1_000 * MS)
+            while c.proc.errors >= 0 && wait_readable([c.proc.errors], 0)[0] { c.read_errors() }
+            fail err("ACP adapter stopped unexpectedly with ${exit_text(c.proc.exit)}")
+        }
+        let ready = a.wait([c.proc.output, c.proc.errors, extra], until, keys || a.abortable)
+        if a.abortable && a.cancelled() { fail Error.of(.Cancelled, "operation cancelled") }
+        if ready[1] { c.read_errors() }
+        if ready[0] {
+            let chunk = std.bytes.Bytes.new()
+            if read_raw(c.proc.output, mut chunk)? == 0 { c.ended = true } else { c.peer.feed(chunk) }
+        } else if !ready[1] && (now() >= until || ready[2] || keys) { return .None }
+        continue
+    }
+}
+
+/// The outcome of a response, with a missing session told apart from other failures.
+priv fn outcome_of(r: jsonrpc.Response) -> std.json.Value fails { Error } {
+    match r.outcome {
+        .Result(raw) => jparse(raw) ?? .Null
+        .Error(e) => {
+            // pi-acp reports a missing session as Invalid params. Keep the classification only.
+            let gone = if e.data is .Some(d) { (jparse(d) ?? .Null).as_str() ?? "" } else { "" }
+            fail Error.of(.Protocol { code: e.code.to_i64(), unknown_session: gone.starts_with("Unknown sessionId:") }, "ACP error ${e.code}: ${e.message}")
+        }
+    }
+}
+
+pub fn id_is(id: jsonrpc.Id, want: i64) -> bool { id is .Int(n) && n == want }
+
+/// Sends a control request. Permission requests during it are cancelled, and notices are kept.
+pub fn App.request(mut a: App, mut c: Client, method: str, params: std.json.Value) -> std.json.Value needs { Sys } fails { Error } {
+    a.request_within(mut c, method, params, REQUEST_LIMIT)?
+}
+
+pub fn App.request_within(mut a: App, mut c: Client, method: str, params: std.json.Value, limit: u64) -> std.json.Value needs { Sys } fails { Error } {
+    let mode = a.mode
+    let updates = std.mem.replace(mut a.updates, Updates {})
+    a.mode = .Collect
+    let done: Result<std.json.Value, Error> = try a.request_loop(mut c, method, params, now() + limit)
+    a.mode = mode
+    a.updates = move updates
+    match move done {
+        .Ok(v) => v.clone()
+        .Err(e) => fail e.clone()
+    }
+}
+
+pub fn App.request_loop(mut a: App, mut c: Client, method: str, params: std.json.Value, until: u64) -> std.json.Value needs { Sys } fails { Error } {
+    let id = c.send(method, params)?
+    loop {
+        let .Some(m) = a.receive(mut c, until, -1, false)? else {
+            if now() >= until { fail err("ACP $method did not respond after 30 seconds") }
+            continue
+        }
+        if a.dispatch(mut c, m, true)? is .Some(r) && id_is(r.id, id) { return outcome_of(r)? }
+        continue
+    }
+}
+
+// ---- starting a session ----
+
+priv fn hello(preview: bool, forms: bool) -> std.json.Value {
+    let me = jobj([("name", jstr("lazyagents")), ("version", jstr(VERSION))])
+    let caps = if preview { jobj([]) } else {
+        jobj([("session", jobj([("configOptions", jobj([("boolean", jobj([]))])), ("notices", jobj([])), ("compaction", jobj([]))]))])
+    }
+    if forms { put(mut caps, "elicitation", jobj([("form", jobj([]))])) }
+    if preview { jobj([("protocolVersion", jnum(2)), ("info", move me), ("capabilities", move caps)]) } else {
+        jobj([("protocolVersion", jnum(1)), ("clientInfo", move me), ("clientCapabilities", move caps)])
+    }
+}
+
+/// V2 wants absolute commands and advertises the transports it takes.
+priv fn prepare_servers(mut servers: Vec<std.json.Value>, r: std.json.Value) needs { Sys } fails { Error } {
+    let names: Vec<str> = []
+    for s in mut servers {
+        let name = text_at(s, "name") ?? ""
+        ensure(!names.contains(name), "duplicate MCP server name ${quoted(name)}")?
+        names.push(name)
+        if s.get_view("command").is_some() {
+            let command = text_at(s, "command") ?? ""
+            let .Some(found) = find_command(command) else { fail err("cannot locate MCP command ${quoted(command)}") }
+            put(mut s, "type", jstr("stdio"))
+            put(mut s, "command", jstr(if found.starts_with("/") { found.clone() } else { pjoin(cwd()?, found) }))
+        }
+        let kind = text_at(s, "type") ?? ""
+        ensure(is_obj(r, ["capabilities", "session", "mcp", kind.clone()]), "the ACP v2 agent does not support $kind MCP servers")?
+    }
+}
+
+/// Starts the agent and opens or resumes a session. `config` adds the built-in tools, saved
+/// approvals and model settings of an agent folder.
+pub fn App.connect(mut a: App, move launch: Launch, cwd: str, move servers: Vec<std.json.Value>, resume: Option<str>, config: Option<AgentConfig>) -> Client needs { Sys } fails { Error } {
+    let l = move launch
+    let list = move servers
+    // Register built-ins before a harness prepares its native MCP config.
+    let approvals: Option<str> = .None
+    if config.is_some() {
+        let added: Result<Option<str>, Error> = try add_builtin(mut list, cwd, l.harness.needs_builtin_approval())
+        match added {
+            .Ok(dir) => approvals = dir.clone()
+            .Err(e) => eline("Lazyagents tools unavailable (${e.text}).")
+        }
+    }
+    let ready: Result<Client, Error> = try {
+        prepare_session(mut l, mut list, resume)?
+        client_spawn(l, cwd)?
+    }
+    let c: Client = match move ready {
+        .Ok(x) => x.clone()
+        .Err(e) => {
+            l.cleanup()
+            if approvals is .Some(d) { remove_tree_quiet(d) }
+            fail e.clone()
+        }
+    }
+    c.approvals = approvals
+    let done: Result<(), Error> = try a.open_session(mut c, mut l, cwd, mut list, resume, config)
+    l.cleanup()
+    if done is .Err(e) { c.kill(); fail e.clone() }
+    c
+}
+
+pub fn App.open_session(mut a: App, mut c: Client, mut l: Launch, cwd: str, mut servers: Vec<std.json.Value>, resume: Option<str>, config: Option<AgentConfig>) needs { Sys } fails { Error } {
+    let wanted = env("LAZYAGENTS_ACP_VERSION") ?? ""
+    let preview = if wanted == "1" { false } else if wanted == "2" { true } else { l.prefers_preview() }
+    c.caps.preview = preview
+    let init: Result<std.json.Value, Error> = try a.request(mut c, "initialize", hello(preview, l.elicitation))
+    if init is .Err(e) && e.kind is .Cancelled { fail e.clone() }
+    let is_v2 = preview && init is .Ok(v) && u64_at(v, "protocolVersion") == .Some(2)
+    if is_v2 {
+        let r = init.ok() ?? .Null
+        c.caps = Capabilities.v2(r)?
+        if !is_obj(r, ["capabilities", "session", "mcp", "stdio"]) && servers.len() > 0 && str_is(servers[servers.len() - 1], "name", "lazyagents") {
+            let _ = try servers.pop()
+            eline("Lazyagents tools unavailable. This adapter lacks stdio MCP support.")
+        }
+        prepare_servers(mut servers, r)?
+    } else {
+        if preview {
+            // A v1 peer cannot read v2's capability fields. Negotiate again on a clean
+            // connection before creating any session.
+            let folder = c.approvals.clone()
+            c.approvals = .None
+            c.close(mut a)
+            c = client_spawn(l, cwd)?
+            c.approvals = folder
+            init = try a.request(mut c, "initialize", hello(false, l.elicitation))
+        }
+        match init {
+            .Ok(r) => c.caps = Capabilities.v1(r)?
+            .Err(e) => fail e.context("ACP initialization failed")
+        }
+    }
+    c.lease = l.lease
+    l.lease = -1
+    let params = jobj([("cwd", jstr(cwd)), ("mcpServers", jlist(servers.clone()))])
+    if l.meta is .Some(m) { put(mut params, "_meta", m.clone()) }
+    if l.system_prompt is .Some(text) {
+        // Never start a session without the agent instructions.
+        ensure(c.caps.system_prompt, "the ${l.harness.display_name()} ACP adapter cannot receive the agent instructions; run `lazyagents repair` to update it")?
+        put(mut params, "systemPrompt", jobj([("mode", jstr("append")), ("content", jlist([text_block(text)]))]))
+    }
+    if c.caps.options && resume.is_none() && config is .Some(cfg) && (cfg.settings.model.is_some() || cfg.settings.thinking.is_some() || cfg.settings.extra.len() > 0) {
+        let ask = jobj([("cwd", jstr(cwd))])
+        if l.meta is .Some(m) { put(mut ask, "_meta", m.clone()) }
+        let got: Result<std.json.Value, Error> = try a.request(mut c, "session/options", ask)
+        match got {
+            .Ok(r) => {
+                let settings = c.initial_settings(parse_options(elems(r.get_view("configOptions"))), cfg.settings)
+                if settings.len() > 0 { put(mut params, "configOptions", jlist(move settings)) }
+            }
+            .Err(e) => if e.is_protocol() { eline("warning: session options unavailable: ${e.text}") } else { fail e.clone() }
+        }
+    }
+    let response: std.json.Value = .Null
+    if resume is .Some(id) {
+        put(mut params, "sessionId", jstr(id))
+        let .Some(method) = c.caps.continuation() else { fail Error.of(.MissingSession, "the harness cannot resume this native session") }
+        let first: Result<std.json.Value, Error> = try a.request(mut c, method, params)
+        match first {
+            .Ok(r) => response = r.clone()
+            .Err(e) => {
+                let what = "could not resume ACP session ${quoted(id)}"
+                if e.kind is .Cancelled { fail e.clone() }
+                if method != "session/resume" || !c.caps.load { fail missing_session(e).context(what) }
+                response = a.request(mut c, "session/load", params) catch { again => fail missing_session(again).context("$what; session/resume failed: ${e.text}") }
+            }
+        }
+        c.session = id.clone()
+    } else {
+        response = a.request(mut c, "session/new", params) catch { e => fail c.session_error(e) }
+        c.session = text_at(response, "sessionId") ?? ""
+        ensure(!c.session.is_empty(), "ACP session response has no sessionId")?
+    }
+    if c.caps.preview { c.options = [] }
+    if response.get_view("configOptions") is .Some(o) && o.is_array() { c.options = parse_options(elems(.Some(o))) }
+    l.verify_startup()?
+    c.ruled = config.is_some()
+}
+
+pub fn Client.session_error(c: Client, e: Error) -> Error {
+    if e.kind is .Cancelled { return e.clone() }
+    if c.harness is .Antigravity && e.kind is .Protocol { code, .. } && code == -32000 {
+        return e.context("Antigravity needs authentication. Run `agy acp --login` or export GEMINI_API_KEY")
+    }
+    e.context("could not create an ACP session; check that the selected harness is signed in")
+}
+
+priv fn has_any(text: str, words: [str]) -> bool {
+    for w in words { if text.contains(w) { return true } }
+    false
+}
+
+/// Only retry an explicitly missing session. A failed login, busy session or lost transport
+/// should leave the original conversation and client intact.
+pub fn missing_session(e: Error) -> Error {
+    let .Protocol { code, unknown_session } = e.kind else { return e.clone() }
+    let m = e.text.lower()
+    if code == -32000 || has_any(m, ["authentication", "credentials", "token expired", "in use", "busy", "unauthorized"]) { return e.clone() }
+    let gone = has_any(m, ["session", "thread", "conversation", "rollout", "resume"]) && has_any(m, [
+        "not found", "does not exist", "unknown session", "unknown thread", "no such", "missing session", "expired",
+        "no session", "not supported", "unsupported", "no rollout", "could not find", "cannot find",
+    ])
+    if code == -32601 || code == -32002 || unknown_session || gone {
+        return Error.of(.MissingSession, "the harness cannot resume this native session: ${e.text}")
+    }
+    e.clone()
+}
+
+/// One sentence for the user. Details stay in the log.
+pub fn friendly_error(name: str, e: Error, diagnostics: Vec<str>) -> str {
+    if e.is_stopped() { return e.text.clone() }
+    if e.is_cancelled() { return "Turn cancelled." }
+    let all = "${std.text.join(diagnostics, "\n")}\n${e.text}"
+    let low = std.text.ascii_lower_str(all)
+    if low.contains("usage limit") {
+        if (try low.find("try again at")).ok() is .Some(i) {
+            let retry = all[i..all.len()].clone().split("\n")[0].split(".")[0].trim()
+            let rest = retry[1..retry.len()].clone()
+            let first = std.text.ascii_upper_str(retry[0..1].clone())
+            return "Usage limit reached. $first$rest."
+        }
+        return "Usage limit reached. Try again later."
+    }
+    for w in ["authentication", "not logged in", "no api key", "missing credential"] {
+        if low.contains(w) { return "$name authentication failed. Sign in and try again." }
+    }
+    "$name could not complete the request. Try again."
+}
+
+pub fn Client.friendly(c: Client, e: Error) -> str { friendly_error(c.harness.display_name(), e, c.diagnostics) }
+
+// ---- settings ----
+
+pub fn Client.setting(c: Client, id: str, value: std.json.Value) -> std.json.Value {
+    let v = jobj([("configId", jstr(id)), ("value", value.clone())])
+    if value.is_bool() { put(mut v, "type", jstr("boolean")) } else if c.caps.preview { put(mut v, "type", jstr("id")) }
+    v
+}
+
+pub fn Client.initial_settings(c: Client, all: Vec<ConfigOption>, saved: ModelSettings) -> Vec<std.json.Value> {
+    let model = if find_option(all, .Model) is .Some(o) { o.id.clone() } else { "" }
+    let thinking = if find_option(all, .Thinking) is .Some(o) { o.id.clone() } else { "" }
+    let extras = [o.id.clone() for o in extra_options(all)]
+    let out: Vec<std.json.Value> = []
+    for o in all {
+        let want: Option<std.json.Value> = .None
+        if o.id == model { if saved.model is .Some(m) { want = .Some(jstr(m)) } }
+        else if o.id == thinking { if saved.thinking is .Some(t) { want = .Some(jstr(t)) } }
+        else if extras.contains(o.id) { for e in saved.extra { if e.0 == o.id { want = .Some(e.1.clone()) } } }
+        // A preceding model choice may change which values are valid. The setup response is
+        // authoritative and chat reconciles the result.
+        if want is .Some(w) && o.saved_value(w) is .Some(v) { out.push(c.setting(o.id, v)) }
+    }
+    out
+}
+
+pub fn App.set_option(mut a: App, mut c: Client, id: str, value: std.json.Value) needs { Sys } fails { Error } {
+    let params = c.setting(id, value)
+    put(mut params, "sessionId", jstr(c.session))
+    let r = a.request(mut c, "session/set_config_option", params) catch { e => fail e.context("could not set ACP option ${quoted(id)}") }
+    if r.get_view("configOptions") is .Some(o) && o.is_array() { c.options = parse_options(elems(.Some(o))) } else {
+        for o in mut c.options { if o.id == id { o.value = value.clone() } }
+    }
+}
+
+// ---- what the agent sends ----
+
+/// Answers requests and applies notifications. Gives responses to the caller.
+pub fn App.dispatch(mut a: App, mut c: Client, m: jsonrpc.Message, cancelled: bool) -> Option<jsonrpc.Response> needs { Sys } fails { Error } {
+    match m {
+        .Response(r) => {
+            if r.outcome is .Result(raw) && raw.contains("\"usage\"") && jparse(raw) is .Some(v) && v.get_view("usage") is .Some(u) && u.is_object() {
+                c.usage = .Some(Usage { input: u64_at(u, "inputTokens"), output: u64_at(u, "outputTokens"), total: u64_at(u, "totalTokens") })
+            }
+            return .Some(r.clone())
+        }
+        .Request(r) => {
+            let params = jparse(r.params ?? "null") ?? .Null
+            match r.method {
+                "session/request_permission" => {
+                    if c.caps.preview { c.preview_permission(mut params) }
+                    a.answer_permission(mut c, r.id, params, cancelled)?
+                }
+                "elicitation/create" => if c.elicitation || !c.caps.preview { a.answer_form(mut c, r.id, params, cancelled)? } else {
+                    c.reject(r.id, -32601, "Unsupported ACP client method: ${r.method}")?
+                }
+                other => c.reject(r.id, -32601, "Unsupported ACP client method: $other")?
+            }
+        }
+        .Notification(n) => if n.method == "session/update" { a.apply_update(mut c, jparse(n.params ?? "null") ?? .Null, cancelled)? }
+    }
+    .None
+}
+
+priv fn chunk_text(u: std.json.Value) -> Option<str> {
+    // Adapters put chunk text in `content.text`, in a string `content`, or in `text`.
+    if u.get_view("content") is .Some(c) {
+        if c.as_str() is .Some(t) { return .Some(t) }
+        if text_at(c, "text") is .Some(t) { return .Some(t) }
+    }
+    text_at(u, "text")
+}
+
+pub fn App.apply_update(mut a: App, mut c: Client, move raw: std.json.Value, cancelled: bool) needs { Sys } fails { Error } {
+    let params = move raw
+    let session = text_at(params, "sessionId")
+    let ours = session.is_none() || opt_eq(session, c.session)
+    let u = if params.get_view("update") is .Some(x) { x.to_owned() } else { std.json.Value.Null }
+    let kind = text_at(u, "sessionUpdate") ?? ""
+    if ours && one_of(kind, ["agent_message", "agent_message_chunk", "tool_call_content_chunk", "tool_call", "tool_call_update"]) {
+        for f in ["content", "rawOutput"] {
+            if u.get_view(f) is .Some(v) && (v.is_object() || v.is_array()) {
+                let content = v.to_owned()
+                if a.take_images(mut content, !cancelled)? { put(mut u, f, move content) }
+            }
+        }
+    }
+    if c.caps.preview && a.preview_update(mut c, session ?? c.session.clone(), session.is_some(), kind, u)? { return }
+    if !c.session.is_empty() && !ours { return }
+    if c.pending.is_some() && c.turn.monitor.is_some() && monitor_update_error(u) is .Some(text) {
+        // Drain the final prompt response before accepting another turn.
+        c.turn.provider_error = .Some(text)
+        return
+    }
+    match kind {
+        "session_info_update" => if text_at(u, "title") is .Some(t) && !blank(t) { c.title = .Some(t) }
+        "usage_update" => if u64_at(u, "used") is .Some(used) && u64_at(u, "size") is .Some(size) {
+            let cost: Option<(f64, str)> = .None
+            if dig(u, ["cost", "amount"]) is .Some(n) && n.as_f64() is .Some(amount) && dig_str(u, ["cost", "currency"]) is .Some(cur) { cost = .Some((amount, cur)) }
+            c.context = .Some(ContextUsage { used, size, cost })
+        }
+        "config_option_update" => if u.get_view("configOptions") is .Some(o) && o.is_array() { c.options = parse_options(elems(.Some(o))) }
+        "compaction_update" => if c.compaction(u) is .Some(end) { a.event(.Compacted(end))? }
+        _ => a.plain_update(kind, u)?
+    }
+}
+
+/// The updates that become events, in both versions. A malformed update is skipped.
+pub fn App.plain_update(mut a: App, kind: str, u: std.json.Value) needs { Sys } fails { Error } {
+    match kind {
+        "agent_message_chunk" => if chunk_text(u) is .Some(t) {
+            let text = a.updates.uncite(t)
+            if !text.is_empty() { a.event(.Assistant(text))? }
+        }
+        "agent_thought_chunk" => if chunk_text(u) is .Some(t) { a.event(.Reasoning(t))? }
+        "tool_call" | "tool_call_update" => {
+            let id = text_at(u, "toolCallId") ?? ""
+            if id.is_empty() { return }
+            // Some adapters send an empty raw output and put the error in `content`.
+            let output: Option<std.json.Value> = .None
+            if u.get_view("rawOutput") is .Some(o) && !is_blank(o) { output = .Some(o.to_owned()) } else {
+                output = some_value(u, "content")
+                if output.is_none() { output = some_value(u, "locations") }
+            }
+            a.event(.Tool(ToolEvent {
+                call_id: id, title: text_at(u, "title") ?? "Tool call", kind: text_at(u, "kind"),
+                status: if text_at(u, "status") is .Some(s) { .Some(ToolStatus.parse(s)) } else { .None },
+                input: some_value(u, "rawInput"), output,
+            }))?
+        }
+        "notice" => if text_at(u, "title") is .Some(t) && !blank(t) && text_at(u, "severity") is .Some(s) {
+            let severity: Severity = match s { "info" => .Info, "warning" => .Warning, "error" => .Error, _ => .Other }
+            a.notice(Notice { severity, title: t, description: text_at(u, "description") })?
+        }
+        _ => {}
+    }
+}
+
+/// Gives the end of a compaction when it first ends.
+pub fn Client.compaction(mut c: Client, u: std.json.Value) -> Option<Compaction> {
+    let id = text_at(u, "compactionId")?
+    let status = text_at(u, "status")?
+    let (error, ended) = c.compactions.lookup(id) ?? (.None, false)
+    // A patch: omitted keeps the stored error and `null` clears it.
+    if u.get_view("error") is .Some(e) { error = e.as_str() }
+    let end: Option<Compaction> = if ended { .None } else {
+        match status { "completed" => .Some(.Completed), "cancelled" => .Some(.Cancelled), "failed" => .Some(.Failed(error.clone())), _ => .None }
+    }
+    c.compactions.insert(id, (error, ended || end.is_some()))
+    end
+}
+
+/// Replaces image data with a placeholder and shows each image once. Binary output is for live
+/// display only, never for the transcript.
+pub fn App.take_images(mut a: App, mut v: std.json.Value, display: bool) -> bool needs { Sys } fails { Error } {
+    if v.is_array() {
+        let all = elems(.Some(v))
+        let any = false
+        for x in mut all { if a.take_images(mut x, display)? { any = true } }
+        if any { v = jlist(move all) }
+        return any
+    }
+    if str_is(v, "type", "image") && text_at(v, "data") is .Some(data) {
+        if display && a.updates.images.len() < 10 && data.len() <= 7_000_000 {
+            let hash = fnv1a(data)
+            if !a.updates.images.contains(hash) { a.updates.images.push(hash); a.show_live_image(data)? }
+        }
+        v = text_block("[Image]")
+        return true
+    }
+    if v.get_view("content") is .Some(inner) && (inner.is_object() || inner.is_array()) {
+        let content = inner.to_owned()
+        if a.take_images(mut content, display)? { put(mut v, "content", move content); return true }
+    }
+    false
+}
+
+/// Sends text held back for a possible citation and gives the complete answer.
+pub fn App.finish_updates(mut a: App) -> str needs { Sys } fails { Error } {
+    let rest = std.mem.replace(mut a.updates.held, "")
+    if !rest.is_empty() { a.event(.Assistant(rest))? }
+    a.updates.answer.clone()
+}
+
+// ---- ACP v2 Preview differences ----
+
+priv fn content_text(v: std.json.Value) -> str {
+    if v.is_array() { return std.text.join([content_text(x) for x in elems(.Some(v))], "") }
+    text_at(v, "text") ?? ""
+}
+
+/// V2 child activity is attributed separately. In particular a child going idle must never finish
+/// the root prompt or overwrite its configuration.
+pub fn App.preview_update(mut a: App, mut c: Client, session: str, named: bool, kind: str, u: std.json.Value) -> bool needs { Sys } fails { Error } {
+    if kind == "subagent_update" {
+        if text_at(u, "sessionId") is .Some(id) {
+            if text_at(u, "title") is .Some(t) { c.children.insert(id.clone(), t) } else if !c.children.contains(id) { c.children.insert(id.clone(), id.clone()) }
+            a.notice(info("Subagent ${c.children.lookup(id) ?? id.clone()} · ${dig_str(u, ["state", "state"]) ?? "updated"}"))?
+        }
+        return true
+    }
+    if (!c.session.is_empty() && session != c.session) || kind == "session_message" || kind == "session_message_chunk" {
+        let text = if u.get_view("content") is .Some(x) { content_text(x) } else { "" }
+        let title = text_at(u, "title")
+        if !text.is_empty() || title.is_some() { a.notice(info("${c.children.lookup(session) ?? session.clone()} · ${title ?? text}"))? }
+        return true
+    }
+    match kind {
+        "state_update" => if c.pending.is_some() && named {
+            // An idle snapshot can describe the *previous* turn. Only a transition out of
+            // foreground work completes this prompt.
+            let state = text_at(u, "state") ?? ""
+            if state == "idle" { if c.turn.active { c.turn.active = false; c.turn.idle = .Some(u.clone()) } } else {
+                c.turn.active = state == "running" || state == "requires_action"
+                c.turn.idle = .None
+            }
+        }
+        "agent_message" | "agent_message_chunk" | "agent_thought" | "agent_thought_chunk" => {
+            let .Some(id) = text_at(u, "messageId") else { return false }
+            let .Some(content) = u.get_view("content") else { return true }
+            let whole = !kind.ends_with("_chunk")
+            let tag = if whole { kind.clone() } else { kind[0..kind.len() - 6].clone() }
+            let key = "$tag\u{0}$id"
+            let old = c.messages.lookup(key) ?? ""
+            let text = content_text(content)
+            if whole {
+                c.messages.insert(key, text.clone())
+                text = after(text, old) ?? text
+            } else { c.messages.insert(key, "$old$text") }
+            if !text.is_empty() { a.plain_update("${tag}_chunk", jobj([("content", jstr(text))]))? }
+        }
+        "tool_call_content_chunk" => if text_at(u, "toolCallId") is .Some(id) {
+            a.event(.Tool(ToolEvent { call_id: id, title: "Tool call", output: some_value(u, "content") }))?
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Gives a v2 permission request the fields that v1 has.
+pub fn Client.preview_permission(c: Client, mut v: std.json.Value) {
+    let subject = match dig_str(v, ["subject", "type"]) ?? "" {
+        "tool_call" => if dig(v, ["subject", "toolCall"]) is .Some(t) && t.is_object() { t.to_owned() } else { jobj([]) }
+        "command" => jobj([("kind", jstr("execute")), ("rawInput", if v.get_view("subject") is .Some(s) { s.to_owned() } else { .Null })])
+        _ => jobj([])
+    }
+    let title = text_at(v, "title") ?? "Permission required"
+    if text_at(v, "sessionId") is .Some(id) && id != c.session { title = "Subagent ${c.children.lookup(id) ?? id} · $title" }
+    put(mut subject, "title", jstr(title))
+    if v.get_view("description") is .Some(d) { put(mut subject, "description", d.to_owned()) }
+    put(mut v, "toolCall", move subject)
+}
+
+// ---- permissions ----
+
+pub fn App.answer_permission(mut a: App, mut c: Client, id: jsonrpc.Id, params: std.json.Value, cancelled: bool) needs { Sys } fails { Error } {
+    let .Some(list) = params.get_view("options") else { return c.reject(id, -32602, "Invalid session/request_permission params")? }
+    if !list.is_array() { return c.reject(id, -32602, "Invalid session/request_permission params")? }
+    let call = some_value(params, "toolCall")
+    if call.clone() is .Some(x) { let t = x.clone(); c.harness.normalize_tool(mut t); call = .Some(move t) }
+    let options: Vec<PermissionOption> = []
+    for o in elems(.Some(list)) {
+        if text_at(o, "kind") is .Some(kind) && text_at(o, "optionId") is .Some(oid) { options.push(PermissionOption { id: oid, label: text_at(o, "name") ?? kind.clone(), kind }) }
+    }
+    let title: Option<str> = if call is .Some(x) { text_at(x, "title") } else { .None }
+    let request = PermissionRequest { title: title ?? "The agent wants to use a tool", tool_call: call, options, cancelled }
+    let decision: Result<Option<str>, Error> = try a.decide(c.harness, c.ruled, request)
+    let chosen = if decision is .Ok(d) && d is .Some(x) && request.options.any({ o => o.id == x }) { x.clone() } else { "" }
+    let outcome = if chosen.is_empty() { jobj([("outcome", jstr("cancelled"))]) } else { jobj([("outcome", jstr("selected")), ("optionId", jstr(chosen))]) }
+    // Every request needs an answer, also when the decision failed.
+    c.answer(id, jobj([("outcome", move outcome)]))?
+    if decision is .Err(e) { fail e.clone() }
+    let allowed = !chosen.is_empty() && request.options.any({ o => o.id == chosen && (o.kind == "allow_once" || o.kind == "allow_always") })
+    a.event(.Decision { title: request.title.clone(), allowed })?
+}
+
+/// Answers from saved policy when possible and asks the user otherwise.
+pub fn App.decide(mut a: App, h: Harness, ruled: bool, r: PermissionRequest) -> Option<str> needs { Sys } fails { Error } {
+    if r.cancelled { a.event(.Permission(r.clone()))?; return .None }
+    if !ruled { return a.ask_permission(r)? }
+    if load_config(a.root)?.full_access { for o in r.options { if o.kind == "allow_once" { return .Some(o.id.clone()) } } }
+    let once = allow_once(r.options)
+    let rule: Option<Approval> = if once.is_some() && r.tool_call is .Some(call) { permission_candidate(h, call) } else { .None }
+    let .Some(rule_) = rule else { return a.ask_permission(r)? }
+    if permission_saved(a.root, rule_)? { return once }
+    let picked = a.ask_permission(PermissionRequest { options: permission_options(h, r.options, rule_), ..r.clone() })?
+    if opt_eq(picked, REMEMBER) { permission_remember(a.root, rule_)?; return once }
+    picked
+}
+
+/// Answers a tool call of the built-in MCP server.
+pub fn App.answer_builtin(mut a: App, mut c: Client, listener: i32) needs { Sys } fails { Error } {
+    let f = std.os.from_raw(listener)
+    let got: Result<i32, std.sys.IoError> = try { std.os.into_raw(std.sys.Unix.accept(f)?) }
+    let _ = std.os.into_raw(move f)
+    let .Ok(fd) = got else { return }
+    defer close_raw(fd)
+    let data = std.bytes.Bytes.new()
+    let limit = now() + 2_000 * MS
+    loop {
+        if data.len() > MAX_APPROVAL || !wait_readable([fd], limit.saturating_sub(now()))[0] { return }
+        if (read_raw(fd, mut data) ?? 0) == 0 { break }
+        continue
+    }
+    let .Some(call) = (try std.json.Value.parse_bytes(data)).ok() else { return }
+    let name = text_at(call, "name") ?? ""
+    if !one_of(name, NEEDS_APPROVAL) { return }
+    let title = "lazyagents.$name"
+    let request = PermissionRequest {
+        title: title.clone(), options: [PermissionOption { id: "once", kind: "allow_once", label: "Allow once" }],
+        tool_call: .Some(jobj([("name", jstr(title)), ("title", jstr(title)), ("rawInput", some_value(call, "args") ?? .Null)])),
+    }
+    let allowed = opt_eq(a.decide(c.harness, c.ruled, request)?, "once")
+    let _ = try write_raw(fd, [if allowed { 1u8 } else { 0u8 }])
+    a.event(.Decision { title, allowed })?
+}
+
+test "citations disappear, also when split" {
+    let u = Updates {}
+    assert u.uncite("Weather. \u{e200}cite\u{e202}turn2search1\u{e201}") == "Weather. "
+    assert u.uncite("A \u{e200}ci") == "A "
+    assert u.uncite("te\u{e202}turn2") == ""
+    assert u.uncite("s\u{e201} Next.") == " Next." && u.held.is_empty()
+}
+
+priv fn of(code: i64, text: str) -> bool { missing_session(Error.of(.Protocol { code, unknown_session: false }, text.clone())).kind is .MissingSession }
+
+test "errors are short and missing sessions are told apart" {
+    assert friendly_error("Pi", err("No API key for x"), []) == "Pi authentication failed. Sign in and try again."
+    assert friendly_error("Codex", err("x"), ["You've hit your usage limit. Upgrade or try again at 7:35 PM."]) == "Usage limit reached. Try again at 7:35 PM."
+    assert of(-32002, "Resource not found") && of(-32603, "No rollout found for thread")
+    assert !of(-32000, "Authentication required") && !of(-32603, "Session busy") && !of(-32603, "Could not resume: token expired")
+}

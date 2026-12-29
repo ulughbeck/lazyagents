@@ -1,0 +1,342 @@
+/// Forms that an agent asks the user to fill in (`elicitation/create`).
+namespace lazyagents
+
+pub enum FieldInput {
+    Text { min: Option<u64>, max: Option<u64>, format: Option<str> }
+    Integer { min: Option<i64>, max: Option<i64> }
+    Number { min: Option<f64>, max: Option<f64> }
+    Switch
+    Select { options: Vec<FormChoice>, multiple: bool, min: Option<u64>, max: Option<u64> }
+}
+
+pub struct FormChoice {
+    pub value: str
+    pub title: Option<str>
+    pub description: Option<str>
+}
+
+/// One form field, in schema order.
+pub struct FormField {
+    pub name: str
+    pub title: Option<str>
+    pub description: Option<str>
+    pub required: bool
+    pub input: FieldInput
+    pub initial: Option<std.json.Value>
+}
+
+pub enum FormAnswer {
+    /// Only the fields that the user filled in.
+    Accept(std.json.Value)
+    Decline
+    Cancel
+}
+
+pub fn FormChoice.label(c: FormChoice) -> str { c.title.clone() ?? c.value.clone() }
+pub fn FormField.label(f: FormField) -> str { f.title.clone() ?? f.name.clone() }
+
+/// `.None` in a `Result` for an empty optional field.
+pub fn FormField.parse(f: FormField, text: str) -> Result<Option<std.json.Value>, str> {
+    if blank(text) { return if f.required { .Err("a value is required") } else { .Ok(.None) } }
+    match f.input {
+        .Text { min, max, format } => {
+            let n = text.char_count()
+            if min is .Some(m) && n < m { return .Err("enter at least $m characters") }
+            if max is .Some(m) && n > m { return .Err("enter at most $m characters") }
+            if format is .Some(kind) && format_problem(kind, text) is .Some(p) { return .Err(p) }
+            .Ok(.Some(jstr(text)))
+        }
+        .Integer { min, max } => {
+            let n: i64 = try { std.num.parse_i64(text.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => return .Err("enter a whole number") }
+            if min is .Some(m) && n < m { return .Err("enter $m or more") }
+            if max is .Some(m) && n > m { return .Err("enter $m or less") }
+            .Ok(.Some(std.json.Value.from_i64(n)))
+        }
+        .Number { min, max } => {
+            let .Some(n) = (try std.num.parse_f64(text.trim())).ok() else { return .Err("enter a number") }
+            if !std.f64.is_finite(n) { return .Err("enter a number") }
+            if min is .Some(m) && n < m { return .Err("enter ${std.json.encode(m)} or more") }
+            if max is .Some(m) && n > m { return .Err("enter ${std.json.encode(m)} or less") }
+            .Ok(.Some(std.json.Value.from_f64(n)))
+        }
+        _ => .Err("choose an option")
+    }
+}
+
+priv fn format_problem(kind: str, t: str) -> Option<str> {
+    match kind {
+        "email" => {
+            let ok = if cut(t, "@") is .Some(p) {
+                !p.0.is_empty() && p.1.contains(".") && !p.1.starts_with(".") && !p.1.ends_with(".") && !has_space(t) && !p.1.contains("@")
+            } else { false }
+            if ok { .None } else { .Some("enter an email address") }
+        }
+        "uri" => {
+            let ok = false
+            if cut(t, ":") is .Some(p) && !p.0.is_empty() && !has_space(t) {
+                let raw: [u8] = p.0
+                ok = std.text.is_ascii_alpha(raw[0])
+                for b in raw { if !(std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.') { ok = false } }
+            }
+            if ok { .None } else { .Some("enter a URI, for example https://example.com") }
+        }
+        "date" => if t.len() == 10 && (try std.time.parse_date(t)).is_ok() { .None } else { .Some("enter a date as YYYY-MM-DD") }
+        _ => if (try std.time.parse_rfc3339(t)).is_ok() { .None } else { .Some("enter a date and time, for example 2026-01-31T09:00:00Z") }
+    }
+}
+
+pub fn FormField.selection_problem(f: FormField, count: u64) -> Option<str> {
+    let .Select { min, max, .. } = f.input else { return .None }
+    if count == 0 && !f.required { return .None }
+    if min is .Some(m) && count < m { return .Some("select at least $m") }
+    if max is .Some(m) && count > m { return .Some("select at most $m") }
+    .None
+}
+
+/// Shows an answer with option titles.
+pub fn FormField.display(f: FormField, v: std.json.Value) -> str {
+    match v {
+        .Bool(on) => if on { "yes" } else { "no" }
+        .Str(t) => {
+            if f.input is .Select { options, .. } { for o in options { if o.value == t { return o.label() } } }
+            t.clone()
+        }
+        .List { .. } => std.text.join([f.display(x) for x in elems(.Some(v))], ", ")
+        _ => v.encode()
+    }
+}
+
+// ---- reading the request ----
+
+priv fn only_keys(v: std.json.Value, keys: [str]) -> bool { members(v).all { m => one_of(m.0, keys) } }
+
+/// `.None` when `key` exists with another type.
+priv fn opt_u64(v: std.json.Value, key: str) -> Option<Option<u64>> {
+    let .Some(x) = some_value(v, key) else { return .Some(.None) }
+    .Some(.Some(x.as_u64()?))
+}
+
+priv fn opt_str(v: std.json.Value, key: str) -> Option<Option<str>> {
+    let .Some(x) = some_value(v, key) else { return .Some(.None) }
+    .Some(.Some(x.as_str()?))
+}
+
+priv fn strings(v: std.json.Value) -> Option<Vec<str>> {
+    if !v.is_array() { return .None }
+    let out: Vec<str> = []
+    for x in elems(.Some(v)) { out.push(x.as_str()?) }
+    .Some(out)
+}
+
+priv fn titled(v: std.json.Value) -> Option<Vec<FormChoice>> {
+    if !v.is_array() { return .None }
+    let out: Vec<FormChoice> = []
+    for x in elems(.Some(v)) {
+        if !only_keys(x, ["const", "title", "description", "_meta"]) { return .None }
+        out.push(FormChoice { value: text_at(x, "const")?, title: .Some(text_at(x, "title")?), description: opt_str(x, "description")? })
+    }
+    .Some(out)
+}
+
+/// `.None` when the form uses a construct this client cannot show.
+priv fn form_fields(schema: std.json.Value) -> Option<Vec<FormField>> {
+    if (text_at(schema, "type") ?? "object") != "object" { return .None }
+    let props = if some_value(schema, "properties") is .Some(p) { if !p.is_object() { return .None }; members(p) } else { [] }
+    let required = if some_value(schema, "required") is .Some(r) { strings(r)? } else { [] }
+    for r in required { if !props.any({ p => p.0 == r }) { return .None } }
+    let out: Vec<FormField> = []
+    for p in props {
+        if out.any({ f => f.name == p.0 }) { return .None }
+        out.push(form_field(p.0, required.contains(p.0), p.1)?)
+    }
+    .Some(out)
+}
+
+priv fn form_field(name: str, required: bool, s: std.json.Value) -> Option<FormField> {
+    let title = opt_str(s, "title")?
+    let description = opt_str(s, "description")?
+    let initial = some_value(s, "default")
+    let input: FieldInput = match text_at(s, "type")? {
+        "string" => {
+            if !only_keys(s, ["type", "title", "description", "default", "enum", "enumNames", "oneOf", "format", "minLength", "maxLength", "_meta"]) { return .None }
+            if initial is .Some(d) && !d.is_str() { return .None }
+            let format = opt_str(s, "format")?
+            if format is .Some(f) && !one_of(f, ["email", "uri", "date", "date-time"]) { return .None }
+            let min = opt_u64(s, "minLength")?
+            let max = opt_u64(s, "maxLength")?
+            let one = some_value(s, "oneOf")
+            let values = some_value(s, "enum")
+            let names = some_value(s, "enumNames")
+            if one.is_none() && values.is_none() && names.is_none() { .Text { min, max, format } } else {
+                let options: Vec<FormChoice> = []
+                if one is .Some(o) { if values.is_some() || names.is_some() { return .None }; options = titled(o)? }
+                else if values is .Some(v) {
+                    let titles: Option<Vec<str>> = if names is .Some(n) { .Some(strings(n)?) } else { .None }
+                    let list = strings(v)?
+                    if titles is .Some(t) && t.len() != list.len() { return .None }
+                    for i in 0..list.len() { options.push(FormChoice { value: list[i].clone(), title: if titles is .Some(t) { .Some(t[i].clone()) } else { .None }, description: .None }) }
+                } else { return .None }
+                if options.len() == 0 || format.is_some() || min.is_some() || max.is_some() { return .None }
+                if initial is .Some(d) && !options.any({ o => opt_eq(d.as_str(), o.value) }) { initial = .None }
+                .Select { options, multiple: false, min: .None, max: .None }
+            }
+        }
+        "integer" | "number" => {
+            if !only_keys(s, ["type", "title", "description", "default", "minimum", "maximum", "_meta"]) { return .None }
+            for k in ["default", "minimum", "maximum"] {
+                if some_value(s, k) is .Some(v) && (if str_is(s, "type", "integer") { v.as_i64().is_none() } else { v.as_f64().is_none() }) { return .None }
+            }
+            let low = some_value(s, "minimum") ?? .Null
+            let high = some_value(s, "maximum") ?? .Null
+            if str_is(s, "type", "integer") { .Integer { min: low.as_i64(), max: high.as_i64() } } else { .Number { min: low.as_f64(), max: high.as_f64() } }
+        }
+        "boolean" => {
+            if !only_keys(s, ["type", "title", "description", "default", "_meta"]) { return .None }
+            if initial is .Some(d) && !d.is_bool() { return .None }
+            .Switch
+        }
+        "array" => {
+            if !only_keys(s, ["type", "title", "description", "default", "items", "minItems", "maxItems", "_meta"]) { return .None }
+            let items = some_value(s, "items")?
+            if !only_keys(items, ["type", "enum", "anyOf"]) { return .None }
+            let values = some_value(items, "enum")
+            let any = some_value(items, "anyOf")
+            let options: Vec<FormChoice> = []
+            if str_is(items, "type", "string") && any.is_none() { options = [FormChoice { value: v.clone(), title: .None, description: .None } for v in strings(values?)?] }
+            else if text_at(items, "type").is_none() && values.is_none() { options = titled(any?)? }
+            else { return .None }
+            if options.len() == 0 { return .None }
+            if initial is .Some(d) {
+                let kept = [v.clone() for v in strings(d)? if options.any({ o => o.value == v })]
+                initial = if kept.len() == 0 { .None } else { .Some(jstrs(kept)) }
+            }
+            .Select { options, multiple: true, min: opt_u64(s, "minItems")?, max: opt_u64(s, "maxItems")? }
+        }
+        _ => return .None
+    }
+    .Some(FormField { name: name.clone(), title, description, required, input, initial })
+}
+
+priv fn form_action(name: str) -> std.json.Value { jobj([("action", jstr(name))]) }
+priv fn hint(h: Vec<str>) -> Option<str> { if h.len() == 0 { .None } else { .Some(std.text.join(h, " · ")) } }
+
+pub fn App.answer_form(mut a: App, mut c: Client, id: jsonrpc.Id, params: std.json.Value, cancelled: bool) needs { Sys } fails { Error } {
+    let message = text_at(params, "message")
+    let schema = some_value(params, "requestedSchema")
+    if !c.elicitation || !str_is(params, "mode", "form") || message.is_none() || schema.is_none() {
+        return c.reject(id, -32602, "Invalid elicitation/create params or unsupported mode")?
+    }
+    let text = message ?? ""
+    let .Some(fields) = form_fields(schema ?? .Null) else {
+        c.answer(id, form_action("decline"))?
+        return a.event(.Form { message: text, outcome: .Unsupported })?
+    }
+    let done: Result<FormAnswer, Error> = if cancelled { .Ok(.Cancel) } else { try a.ask_form(text, fields) }
+    let (result, outcome): (std.json.Value, FormOutcome) = match done {
+        .Ok(.Accept(content)) => (jobj([("action", jstr("accept")), ("content", content.clone())]), .Answered)
+        .Ok(.Decline) => (form_action("decline"), .Declined)
+        _ => (form_action("cancel"), .Cancelled)
+    }
+    // Every request needs an answer, also when the prompt failed.
+    c.answer(id, result)?
+    a.event(.Form { message: text, outcome })?
+    if done is .Err(e) { fail e.clone() }
+}
+
+// ---- asking ----
+
+/// Asks the user when a turn is live. Esc cancels the request. Ctrl-C stops the turn.
+pub fn App.ask_form(mut a: App, message: str, fields: Vec<FormField>) -> FormAnswer needs { Sys } fails { Error } {
+    if !(a.mode is .Turn) || !a.term { return .Cancel }
+    a.pause_turn()?
+    a.end_output()
+    a.set_status(.Question)
+    out("\u{1b}[33m? ${sanitize(message).trim_end().replace("\n", "\n  ")}\n\u{1b}[0m")
+    let done: Result<FormAnswer, Error> = try a.form(fields)
+    a.set_status(.Working)
+    a.resume_turn()?
+    match move done {
+        .Ok(x) => x.clone()
+        .Err(e) => if e.kind is .Cancelled { .Cancel } else { fail e.clone() }
+    }
+}
+
+/// Asks each field in order, then lets the user review and change the answers.
+pub fn App.form(mut a: App, fields: Vec<FormField>) -> FormAnswer needs { Sys } fails { Error } {
+    let answers = [f.initial.clone() for f in fields]
+    for i in 0..fields.len() { answers[i] = a.ask_field(fields[i], answers[i])? }
+    loop {
+        let labels: Vec<str> = ["submit"]
+        for i in 0..fields.len() {
+            let shown = if answers[i] is .Some(v) { fields[i].display(v) } else { "skipped" }
+            labels.push(compact("${fields[i].label().lower()}: $shown", display_width()))
+        }
+        labels.push("decline")
+        let page = std.num.min<u64>(labels.len(), std.num.max<u64>(term_size().1.saturating_sub(4), 3))
+        let at = a.pick(Ask { message: "send answers?", choices: choices_of(labels), page, help: .Some("select a field to change it"), echo: .Some(">") })?[0]
+        if at == 0 { break }
+        if at == labels.len() - 1 { return .Decline }
+        answers[at - 1] = a.ask_field(fields[at - 1], answers[at - 1])?
+        continue
+    }
+    let content = Fields.new()
+    for i in 0..fields.len() { if answers[i] is .Some(v) { content.add(fields[i].name, v.clone()) } }
+    .Accept(Fields.finish(move content))
+}
+
+pub fn App.ask_field(mut a: App, f: FormField, current: Option<std.json.Value>) -> Option<std.json.Value> needs { Sys } fails { Error } {
+    let label = "${compact(f.label(), display_width()).lower()}:"
+    let help: Vec<str> = []
+    if f.description is .Some(d) { help.push(compact(d, display_width())) }
+    match f.input {
+        .Text { .. } | .Integer { .. } | .Number { .. } => {
+            if !f.required { help.push("optional, leave empty to skip") }
+            let initial = if current is .Some(v) { if v.as_str() is .Some(t) { sanitize(t) } else { v.encode() } } else { "" }
+            let text = a.ask_text(label, initial, hint(help)) { t => if f.parse(t) is .Err(p) { .Some(p.clone()) } else { .None } }?
+            echo_line(">", label, if blank(text) { "skipped" } else { sanitize(text) })
+            f.parse(text).ok() ?? .None
+        }
+        .Switch => a.pick_value(f, label, [("yes", .Some(jbool(true))), ("no", .Some(jbool(false)))], current, help)?
+        .Select { options, multiple, .. } => {
+            let names = [if o.description is .Some(d) { "${o.label()} · $d" } else { o.label() } for o in options]
+            if !multiple {
+                let all: Vec<(str, Option<std.json.Value>)> = [(names[i].clone(), .Some(jstr(options[i].value))) for i in 0..options.len()]
+                return a.pick_value(f, label, all, current, help)?
+            }
+            if !f.required { help.push("optional") }
+            help.push("space to select")
+            let now: Vec<std.json.Value> = if current is .Some(v) { elems(.Some(v)) } else { [] }
+            let marked = [i for i in 0..options.len() if now.any({ v => opt_eq(v.as_str(), options[i].value) })]
+            let choices = [Choice { label: compact(names[i], display_width()), answer: .Some(options[i].label()) } for i in 0..options.len()]
+            let picked = a.pick_checked<Error>(Ask { message: label, choices, help: hint(help), echo: .Some(">"), multiple: true, marked }) { m => f.selection_problem(m.len()) }?
+            if picked.len() == 0 && !f.required { return .None }
+            .Some(jstrs([options[i].value.clone() for i in picked]))
+        }
+    }
+}
+
+/// One answer from a menu. The cursor starts at the current answer.
+pub fn App.pick_value(mut a: App, f: FormField, label: str, options: Vec<(str, Option<std.json.Value>)>, current: Option<std.json.Value>, about: Vec<str>) -> Option<std.json.Value> needs { Sys } fails { Error } {
+    let all = options.clone()
+    let help = about.clone()
+    if !f.required { all.push(("skip", .None)); help.push("optional") }
+    let choices = [Choice { label: compact(o.0, display_width()), answer: .Some(if o.1 is .Some(v) { f.display(v) } else { "skipped" }) } for o in all]
+    let cursor = all.find_index({ o => o.1 == current }) ?? 0
+    let at = a.pick(Ask { message: label.clone(), choices, cursor, help: hint(help), echo: .Some(">") })?[0]
+    all[at].1.clone()
+}
+
+test "forms keep supported fields and check answers" {
+    let s = std.json.Value.parse(r#"{"type":"object","properties":{"n":{"type":"string","minLength":2},"c":{"type":"integer","minimum":1,"maximum":9},"e":{"type":"string","enum":["a","b"],"enumNames":["A","B"],"default":"z"},"m":{"type":"array","items":{"type":"string","enum":["x"]},"minItems":1}},"required":["n"]}"#)?
+    let .Some(f) = form_fields(s) else { assert false; return }
+    assert f.len() == 4 && f[2].initial.is_none()
+    assert f[0].parse("a") is .Err(e) && e == "enter at least 2 characters"
+    assert f[0].parse(" ") is .Err(e2) && e2 == "a value is required"
+    assert f[1].parse("12") is .Err(e3) && e3 == "enter 9 or less"
+    assert f[1].parse("x") is .Err(e4) && e4 == "enter a whole number"
+    assert f[2].display(jstr("b")) == "B" && f[3].selection_problem(0).is_none()
+    assert form_fields(std.json.Value.parse("{\"properties\":{\"a\":{\"type\":\"object\"}}}")?).is_none()
+    assert form_fields(std.json.Value.parse("{\"properties\":{\"a\":{\"type\":\"string\",\"pattern\":\"x\"}}}")?).is_none()
+    assert format_problem("email", "a@b.c").is_none() && format_problem("email", "a@b").is_some()
+    assert format_problem("date", "2026-02-30").is_some() && format_problem("uri", "x:y").is_none()
+}

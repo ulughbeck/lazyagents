@@ -1,0 +1,289 @@
+/// Installs and resolves shared npm adapters. Native ACP commands bypass this module.
+///
+/// Agents share releases under `~/.lazyagents/adapters/<package>/<version>`. Installs lock the
+/// package directory, verify the staged release, then publish it with a rename. Chats share a
+/// read lock on their release until the adapter exits.
+namespace lazyagents
+
+/// Written last into a release directory. A directory without it is not trusted.
+const MARKER: str = ".lazyagents-adapter.json"
+
+priv fn cache_dir() -> str needs { std.sys.Env } fails { Error } {
+    let .Some(home) = env_full("HOME") else { fail err("HOME is not set, so lazyagents cannot find ~/.lazyagents") }
+    pjoin(home, ".lazyagents/adapters")
+}
+
+priv fn release_dir(s: AdapterSpec, version: str) -> str needs { std.sys.Env } fails { Error } { "${cache_dir()?}/${s.package}/$version" }
+priv fn adapter_binary(prefix: str, s: AdapterSpec) -> str { "$prefix/node_modules/.bin/${s.binary}" }
+
+/// The version npm installed, from the package manifest.
+priv fn installed_version(prefix: str, package: str) -> str needs { std.sys.Fs } fails { Error } {
+    let p = "$prefix/node_modules/$package/package.json"
+    let bytes = read_bytes(p)?
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(bytes)
+    let .Ok(v) = parsed else { fail err("could not parse $p") }
+    let .Some(version) = text_at(v, "version") else { fail err("$p has no version") }
+    version
+}
+
+/// A published release has its marker, the expected package version, and the binary.
+priv fn valid_release(prefix: str, s: AdapterSpec, version: str) -> bool needs { std.sys.Fs } {
+    let marker: Result<std.json.Value, Error> = try read_json("$prefix/$MARKER")
+    let .Ok(m) = marker else { return false }
+    str_is(m, "package", s.package) && str_is(m, "version", version) && (installed_version(prefix, s.package) ?? "") == version
+        && is_file(adapter_binary(prefix, s))
+}
+
+/// The adapter that a chat should run.
+enum Resolved {
+    Found { prefix: str, version: str }
+    /// Only adapters below the tested floor are installed.
+    TooOld(str)
+    /// An agent-local adapter exists but its version cannot be read.
+    Unreadable
+    Missing
+}
+
+/// Prefer the pinned release. Otherwise pick the newest compatible adapter across the shared
+/// cache and the agent-local folder that lazyagents 0.2 and older installed.
+priv fn resolve_adapter(root: str, h: Harness, s: AdapterSpec) -> Resolved needs { Sys } fails { Error } {
+    let pinned = release_dir(s, s.version)?
+    if valid_release(pinned, s, s.version) { return .Found { prefix: pinned, version: s.version.clone() } }
+    let best: Option<(str, str)> = .None
+    let candidates: Vec<(str, str)> = []
+    let shared = "${cache_dir()?}/${s.package}"
+    for e in list_dir(shared) ?? [] {
+        let prefix = release_dir(s, e.name)?
+        if meets_floor(e.name, s.min_version) && !meets_floor(e.name, s.max_exclusive) && valid_release(prefix, s, e.name) { candidates.push((prefix, e.name.clone())) }
+    }
+    let local = "${paths(root).runtime}/acp-${h.id()}"
+    let state: Resolved = .Missing
+    if exists(local) {
+        // Earlier releases accepted any agent adapter at or above the floor.
+        let version: Result<str, Error> = try installed_version(local, s.package)
+        match version {
+            .Ok(v) => if !meets_floor(v, s.min_version) { state = .TooOld(v.clone()) } else if is_file(adapter_binary(local, s)) { candidates.push((local, v.clone())) }
+            .Err(_) => state = .Unreadable
+        }
+    }
+    for c in candidates {
+        let .Some(v) = parse_version(c.1) else { continue }
+        let better = if best is .Some(b) && parse_version(b.1) is .Some(old) { newer(v, old) } else { true }
+        if better { best = .Some(c.clone()) }
+    }
+    if best is .Some(b) { return .Found { prefix: b.0.clone(), version: b.1.clone() } }
+    state
+}
+
+priv fn require_release(r: Resolved, root: str, s: AdapterSpec) -> (str, str) fails { Error } {
+    match r {
+        .Found { prefix, version } => (prefix.clone(), version.clone())
+        .TooOld(v) => fail err("the ACP adapter ${s.package} $v is older than ${s.min_version}; run `lazyagents repair` in $root")
+        .Unreadable => fail err("could not read the ACP adapter version; run `lazyagents repair` in $root")
+        .Missing => fail err("the ACP adapter is missing; run `lazyagents repair` in $root")
+    }
+}
+
+pub struct AdapterFile {
+    pub path: str
+    pub version: str
+    /// A shared lock on the release, or -1 for an agent-local adapter.
+    pub lease: i32
+}
+
+priv fn same_folder(fd: i32, p: str) -> bool needs { Sys } {
+    let f = std.os.from_raw(fd)
+    let held: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(f)
+    let _ = std.os.into_raw(move f)
+    held is .Ok(a) && stat_of(p) is .Some(b) && a.inode == b.inode && a.dev == b.dev
+}
+
+/// Keeps the exact release selected at startup for negotiation and /status.
+pub fn adapter_executable(root: str, h: Harness, s: AdapterSpec) -> AdapterFile needs { Sys } fails { Error } {
+    let (prefix, version) = require_release(resolve_adapter(root, h, s)?, root, s)?
+    let release = release_dir(s, version)?
+    let lease: i32 = -1
+    if prefix == release {
+        lease = open_raw(release, std.os.O_RDONLY, 0)?
+        let locked = flock_raw(lease, .SharedNonBlocking) ?? false
+        if !locked { close_raw(lease); fail err("ACP adapter is being repaired. Try again when repair finishes") }
+        // A repair may have published a replacement between open and lock.
+        if !same_folder(lease, release) || !valid_release(release, s, version) {
+            unlock_raw(lease)
+            fail err("ACP adapter changed during startup. Start chat again.")
+        }
+    }
+    AdapterFile { path: adapter_binary(prefix, s), version, lease }
+}
+
+/// Installs a missing adapter only after an interactive first-use choice. A cached or agent-local
+/// adapter is used without the network.
+pub fn App.ensure_adapter(mut a: App, h: Harness) needs { Sys } fails { Error } {
+    let _ = require_runtime(h)?
+    let .Some(s) = h.adapter() else { return }
+    let found = resolve_adapter(a.root, h, s)?
+    if found is .Found { .. } { return }
+    if !a.term {
+        if found is .Missing { fail err("the ACP adapter is missing; run `lazyagents repair` before using chat in a pipe") }
+        let _ = require_release(found, a.root, s)?
+        return
+    }
+    let yes = a.confirm("Install the missing ACP adapter now", true) catch { e => if e.kind is .Cancelled { false } else { fail e } }
+    ensure(yes, "chat needs the ACP adapter; run `lazyagents repair` when ready")?
+    let _ = a.install_adapter(h, false)?
+}
+
+/// Makes the pinned release available in the shared cache and gives its version. A valid cached
+/// release is reused without the network, unless `replace` is set.
+pub fn App.install_adapter(mut a: App, h: Harness, replace: bool) -> Option<str> needs { Sys } fails { Error } {
+    let .Some(s) = h.adapter() else { return .None }
+    if replace || !valid_release(release_dir(s, s.version)?, s, s.version) {
+        let .Some(npm) = find_command("npm") else { fail err("npm is required to install the ACP adapter") }
+        a.cancel_begin()?
+        a.spin("Preparing harness...")
+        let done: Result<(), Error> = try a.install_release(npm, s, replace)
+        a.spin_stop()
+        a.cancel_end()
+        if done is .Err(e) { fail e.clone() }
+    }
+    .Some(s.version.clone())
+}
+
+priv fn stop_if_cancelled(mut a: App) needs { Sys } fails { Error } { if a.cancelled() { fail Error.of(.Cancelled, "operation cancelled") } }
+
+/// Installs one release under the package lock. Another process may finish the same release
+/// first, which makes this install unnecessary unless it replaces it.
+pub fn App.install_release(mut a: App, npm: str, s: AdapterSpec, replace: bool) needs { Sys } fails { Error } {
+    let folder = "${cache_dir()?}/${s.package}"
+    mkdirs(folder)?
+    let lock = open_raw(folder, std.os.O_RDONLY, 0)?
+    defer unlock_raw(lock)
+    // Wait while another lazyagents process installs this package.
+    while !flock_raw(lock, .ExclusiveNonBlocking)? {
+        let _ = a.wait([], now() + 100 * MS, true)
+        stop_if_cancelled(mut a)?
+    }
+    let release = release_dir(s, s.version)?
+    if !replace && valid_release(release, s, s.version) { return }
+    // Do not remove modules from under a running Node process.
+    let held: i32 = -1
+    if exists(release) {
+        held = open_raw(release, std.os.O_RDONLY, 0)?
+        if !flock_raw(held, .ExclusiveNonBlocking)? {
+            close_raw(held)
+            fail err("${s.package}@${s.version} is in use. Close chats using this adapter before running repair.")
+        }
+    }
+    defer unlock_raw(held)
+    let workspace = staging_dir(folder)?
+    let done: Result<bool, Error> = try {
+        let prefix = "$workspace/install"
+        mkdirs(prefix)?
+        a.run_npm(npm, prefix, "${s.package}@${s.version}")?
+        seal(prefix, s)?
+        publish(workspace, prefix, release)?
+        true
+    }
+    // Never drop the only remaining copy of the previous release.
+    if exists(release) || !exists("$workspace/previous") { remove_tree_quiet(workspace) }
+    if done is .Err(e) { fail e.clone() }
+}
+
+/// A private folder for the install and any rollback copy. Publication uses rename, so use the
+/// package directory when the temp directory is unavailable or on another filesystem.
+priv fn staging_dir(folder: str) -> str needs { Sys } fails { Error } {
+    let name = ".lazyagents-${uuid7()}"
+    let temp = temp_dir()
+    if stat_of(temp) is .Some(t) && stat_of(folder) is .Some(f) && t.dev == f.dev {
+        let p = pjoin(temp, name)
+        if (try std.sys.Fs.create_dir_mode(p, 0o700)).is_ok() { return p }
+    }
+    let p = pjoin(folder, name)
+    try { std.sys.Fs.create_dir_mode(p, 0o700)? } catch { e => fail io_err(e, "could not create a temporary adapter directory") }
+    p
+}
+
+pub fn App.run_npm(mut a: App, npm: str, prefix: str, package: str) needs { Sys } fails { Error } {
+    let p = spawn(Spawn {
+        program: npm.clone(), output: .Pipe, errors: .Pipe, group: true,
+        args: ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--package-lock=false", "--no-save", "--prefix", prefix.clone(), package.clone()],
+    })?
+    let texts = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    // npm's own children can keep the pipes open, so also look at the process itself.
+    while !(p.poll_exit() || (p.output < 0 && p.errors < 0)) {
+        let ready = a.wait([p.output, p.errors], now() + 50 * MS, true)
+        if a.cancelled() {
+            // Stop npm and its children before the staging files are removed.
+            p.kill_wait()
+            p.close_pipes()
+            fail Error.of(.Cancelled, "operation cancelled")
+        }
+        if ready[0] && (read_raw(p.output, mut texts[0]) ?? 0) == 0 { close_raw(p.output); p.output = -1 }
+        if ready[1] && (read_raw(p.errors, mut texts[1]) ?? 0) == 0 { close_raw(p.errors); p.errors = -1 }
+    }
+    let _ = p.wait_until(now() + 5_000 * MS)
+    for i in 0..2u64 {
+        let fd = if i == 0 { p.output } else { p.errors }
+        while fd >= 0 && wait_readable([fd], 0)[0] && (read_raw(fd, mut texts[i]) ?? 0) > 0 { }
+    }
+    p.close_pipes()
+    if p.succeeded() { return }
+    let detail = std.text.from_utf8_lossy(texts[1]).trim()
+    if detail.is_empty() { detail = std.text.from_utf8_lossy(texts[0]).trim() }
+    fail err(if detail.is_empty() { "npm could not install $package" } else { "npm could not install $package: $detail" })
+}
+
+/// Checks a finished npm install and marks it as a complete release.
+priv fn seal(prefix: str, s: AdapterSpec) needs { Sys } fails { Error } {
+    let version = installed_version(prefix, s.package)?
+    ensure(version == s.version, "npm installed ${s.package} $version, but lazyagents needs ${s.version}")?
+    let binary = adapter_binary(prefix, s)
+    ensure(is_file(binary), "npm did not install the ACP adapter binary $binary")?
+    let marker = jobj([("package", jstr(s.package)), ("version", jstr(version)), ("binary", jstr(s.binary))])
+    write_file("$prefix/$MARKER", std.json.encode_pretty(marker))?
+}
+
+priv fn publish(workspace: str, prefix: str, release: str) needs { Sys } fails { Error } {
+    let previous = "$workspace/previous"
+    let had = lstat_of(release).is_some()
+    if had { rename(release, previous) catch { e => fail e.context("could not move the previous ACP adapter aside") } }
+    let done: Result<(), Error> = try rename(prefix, release)
+    let .Err(e) = done else { return }
+    if had {
+        let back: Result<(), Error> = try rename(previous, release)
+        if back is .Err(b) { fail err("could not publish the ACP adapter (${e.text}) or restore it (${b.text}); the previous adapter is at $previous") }
+    }
+    fail e.context("could not publish the ACP adapter")
+}
+
+// ---- signing in ----
+
+const CLAUDE_CREDENTIALS: [str; 9] = [
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_MANTLE", "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+]
+
+/// Offers to sign in when neither the CLI, the shell nor the owner's settings have credentials.
+pub fn App.ensure_signed_in(mut a: App, h: Harness) needs { Sys } fails { Error } {
+    let (status, login): (Vec<str>, Vec<str>) = match h {
+        .Codex => (["login", "status"], ["login"])
+        .Claude => (["auth", "status"], ["auth", "login"])
+        _ => return
+    }
+    let provided = if h is .Codex {
+        any_variable_set(["CODEX_API_KEY", "OPENAI_API_KEY"]) || custom_provider(codex_provider().0)
+    } else { any_variable_set(CLAUDE_CREDENTIALS) || claude_provider().has_credentials() }
+    if provided { return }
+    let name = h.display_name()
+    let .Some(program) = find_command(h.command()) else { fail err("$name is no longer available") }
+    if run_to_end(Spawn { program: program.clone(), args: status }) { return }
+    ensure(a.confirm("$name is not signed in. Sign in now", true)?, "$name authentication is required")?
+    ensure(run_to_end(Spawn { program, args: login, input: .Inherit, output: .Inherit, errors: .Inherit }), "$name login did not complete")?
+}
+
+priv fn run_to_end(s: Spawn) -> bool needs { Sys } {
+    let started: Result<Proc, Error> = try spawn(s)
+    let .Ok(p) = move started else { return false }
+    let _ = p.wait_until(std.u64.MAX)
+    p.succeeded()
+}

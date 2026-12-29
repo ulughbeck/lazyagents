@@ -1,0 +1,104 @@
+/// Markdown is the only memory store. Coordinate writers on the stable directory
+/// inode, since an atomic save replaces the file itself.
+namespace lazyagents
+
+const MEMORY_LIMIT: u64 = 16 * 1024
+const O_NOFOLLOW: i32 = if std.os.linux() { 0x20000 } else { 0x100 }
+const O_DIRECTORY: i32 = if std.os.linux() { 0x10000 } else { 0x100000 }
+
+pub fn require_directory(p: str) needs { std.sys.Fs } fails { Error } {
+    let st = std.sys.Fs.lstat(p) catch { e => fail io_err(e, "could not open $p") }
+    ensure(st.kind is .Dir, "Expected a local directory, not a link.")?
+}
+
+/// Reads a regular file without other links from an open descriptor, and closes it.
+pub fn read_regular(fd: i32, limit: u64) -> str needs { std.os.Libc } fails { Error } {
+    defer close_raw(fd)
+    let f = std.os.from_raw(fd)
+    let got: Result<std.sys.CStat, std.os.Errno> = try f.fstat()
+    let _ = std.os.into_raw(move f)
+    let .Ok(c) = got else { fail err("could not inspect the file") }
+    ensure(std.sys.stat_meta(c).kind is .File && std.sys.stat_nlink(c) == 1, "Expected a regular file without links.")?
+    let data = std.bytes.Bytes.new()
+    while data.len() <= limit && read_raw(fd, mut data)? > 0 { }
+    ensure(data.len() <= limit, "File exceeds the ${limit / 1024} KiB limit.")?
+    let text = data.to_str() catch { std.Malformed { .. } => fail err("stream did not contain valid UTF-8") }
+    ensure(!text.contains("\u{0}"), "Expected UTF-8 text without NUL bytes.")?
+    text
+}
+
+pub fn memory_read(state: str) -> str needs { Sys } fails { Error } {
+    require_directory(state)?
+    read_regular(open_raw("$state/MEMORY.md", O_NOFOLLOW | std.os.O_NONBLOCK, 0)?, MEMORY_LIMIT)?
+}
+
+priv fn memory_update(state: str, edit: (mut str) -> () fails E) -> str needs { Sys } fails { Error, E } {
+    require_directory(state)?
+    let lock = open_raw(state, std.os.O_RDONLY, 0)?
+    defer unlock_raw(lock)
+    let _ = flock_raw(lock, .Exclusive)?
+    let original = memory_read(state)?
+    let next = original.clone()
+    edit(mut next)?
+    if blank(next) { next = "# Memory\n" }
+    if next == original { return "Memory unchanged." }
+    ensure(next.len() <= MEMORY_LIMIT, "Memory would exceed 16 KiB. Shorten existing notes first.")?
+    ensure(memory_read(state)? == original, "Memory changed. Read it again before editing.")?
+    replace_file("$state/MEMORY.md", next, 0o600, true)?
+    "Memory updated."
+}
+
+priv fn check_memory_text(text: str) fails { Error } {
+    ensure(!blank(text) && !text.contains("\u{0}"), "Expected nonempty memory text.")?
+    ensure(text.len() <= MEMORY_LIMIT, "Memory text exceeds 16 KiB.")?
+}
+
+priv fn without_bullet(s: str) -> str {
+    let t = s.trim()
+    while t.starts_with("- ") { t = t[2..t.len()].clone() }
+    t
+}
+
+pub fn memory_add(state: str, raw: str) -> str needs { Sys } fails { Error } {
+    check_memory_text(raw)?
+    let text = without_bullet(raw).trim()
+    check_memory_text(text)?
+    ensure(!text.contains("\n") && !text.contains("\r"), "Add one memory per call.")?
+    memory_update(state) { mut memory =>
+        if !text_lines(memory).any({ l => without_bullet(l) == text }) {
+            if !memory.is_empty() && !ends_line(memory) { memory.push("\n") }
+            memory.push("- $text\n")
+        }
+    }?
+}
+
+/// `s` with `from..to` replaced.
+pub fn splice(s: str, from: u64, to: u64, with: str) -> str {
+    let out = s[0..from].clone()
+    out.push(with)
+    out.push(s[to..s.len()])
+    out
+}
+
+pub fn memory_edit(state: str, old: str, new: str) -> str needs { Sys } fails { Error } {
+    check_memory_text(old)?
+    if !new.is_empty() { check_memory_text(new)? }
+    memory_update(state) { mut memory =>
+        let start = memory.find(old) catch { NotFound {} => fail err("No exact match. Read memory again.") }
+        ensure((memory.rfind(old) ?? 0) == start, "Ambiguous match. Include more surrounding text.")?
+        let end = start + old.len()
+        let begin = start
+        if new.is_empty() {
+            // Removing an entire bullet by its text should leave no empty marker.
+            let head: str = memory[0..start].clone()
+            let newline: Result<u64, NotFound> = try head.rfind("\n")
+            let line = if newline is .Ok(i) { i + 1 } else { 0 }
+            let marker: str = head[line..start].clone()
+            if (marker.is_empty() || marker == "- ") && (end == memory.len() || memory.byte(end) == '\n') {
+                begin = line
+                if end < memory.len() { end += 1 }
+            }
+        }
+        memory = splice(memory, begin, end, new)
+    }?
+}

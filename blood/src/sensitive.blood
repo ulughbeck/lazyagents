@@ -1,0 +1,33 @@
+namespace lazyagents
+
+const SENSITIVE_DIRS: [str; 9] = [".agents", ".lazyagents", ".git", ".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker"]
+const SENSITIVE_NAMES: [str; 12] = [
+    ".netrc", ".npmrc", ".pypirc", ".credentials.json", "credentials", "credentials.json", "auth.json",
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".htpasswd",
+]
+const SENSITIVE_EXTENSIONS: [str; 6] = ["pem", "key", "p12", "pfx", "jks", "keystore"]
+const ENV_SAMPLES: [str; 4] = [".example", ".sample", ".template", ".dist"]
+
+pub fn one_of(s: str, all: [str]) -> bool {
+    for a in all { if a == s { return true } }
+    false
+}
+
+/// Whether the path names a credential file or a file in a credential or state directory.
+pub fn sensitive(path: str) -> bool {
+    let parts = path.lower().split("/")
+    parts.retain({ p => !p.is_empty() && p != "." })
+    if parts.len() == 0 { return false }
+    let name = parts[parts.len() - 1].clone()
+    for i in 0..parts.len() - 1 { if one_of(parts[i], SENSITIVE_DIRS) { return true } }
+    if after(name, ".env") is .Some(rest) && (rest.is_empty() || (rest.starts_with(".") && !one_of(rest, ENV_SAMPLES))) { return true }
+    let dot = name.rfind(".") ?? 0
+    let stem = if dot > 0 { name[0..dot].clone() } else { name.clone() }
+    let ext = if dot > 0 { name[dot + 1..name.len()].clone() } else { "" }
+    one_of(name, SENSITIVE_NAMES) || one_of(ext, SENSITIVE_EXTENSIONS) || stem == "secret" || stem == "secrets"
+}
+
+test "sensitive names" {
+    for p in ["auth.json", ".agents/x", "a/.SSH/b", ".env", ".env.local", "k.PEM", "secrets.toml"] { assert sensitive(p) }
+    for p in ["notes.md", ".env.example", "agents/x", "key", ".envrc"] { assert !sensitive(p) }
+}

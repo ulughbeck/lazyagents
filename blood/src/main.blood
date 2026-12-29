@@ -1,0 +1,98 @@
+/// The command line.
+namespace lazyagents
+
+const HELP: str = "Turn any folder into a local AI agent. Describe its role, choose harness, and start chatting.
+
+Usage: lazyagents [COMMAND]
+
+Commands:
+  init    Create an agent in the current folder
+  chat    Chat with the agent in the current folder
+  repair  Repair the runtime files for the agent in the current folder
+  mcp     Serve this agent's memory, session history and skills over MCP stdio
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+"
+
+const CHAT_HELP: str = "Chat with the agent in the current folder
+
+Usage: lazyagents chat [OPTIONS]
+
+Options:
+  -r, --resume [<RESUME>]  Pick a previous session, or resume by ID or name
+      --harness <HARNESS>  Use this harness for the conversation, even if the previous one is unavailable
+  -h, --help               Print help
+"
+
+priv fn ensure_plain(rest: Vec<str>) fails { Error } { if rest.len() > 0 { fail err("unexpected argument '${rest[0]}' found") } }
+
+/// A mistake on the command line: exit status 2.
+priv fn usage(text: str) -> u8 needs { std.os.Libc } {
+    eline("error: $text\n\nUsage: lazyagents [COMMAND]\n\nFor more information, try '--help'.")
+    2
+}
+
+priv fn agent_root() -> str needs { Sys } fails { Error } {
+    let here = cwd()?
+    ensure(is_dir(paths(here).state), "no agent found in the current folder; run `lazyagents init` first")?
+    here
+}
+
+priv fn command(args: Vec<str>) -> u8 needs { Sys } fails { Error } {
+    if args.len() == 0 { oline(HELP); return 0 }
+    let rest = args[1..args.len()].to_vec()
+    match args[0] {
+        "-h" | "--help" | "help" => { out(HELP); return 0 }
+        "-V" | "--version" => { oline("lazyagents $VERSION"); return 0 }
+        "mcp" => {
+            let agent = "."
+            let approval: Option<str> = .None
+            let i: u64 = 0
+            while i < rest.len() {
+                if (rest[i] == "--agent" || rest[i] == "--approval") && i + 1 < rest.len() {
+                    if rest[i] == "--agent" { agent = rest[i + 1].clone() } else { approval = .Some(rest[i + 1].clone()) }
+                    i += 2
+                } else { return usage("unexpected argument '${rest[i]}' found") }
+            }
+            mcp_serve(agent, approval)?
+        }
+        "init" => { ensure_plain(rest)?; wizard_run(cwd()?)? }
+        "repair" => {
+            ensure_plain(rest)?
+            let a = App.new(agent_root()?)
+            let h = harness_get(load_config(a.root)?.harness)?
+            let _ = require_runtime(h)?
+            let version = a.install_adapter(h, true)?
+            oline(if version is .Some(v) { "${h.display_name()} adapter $v is ready." } else { "${h.display_name()} runtime files are ready." })
+        }
+        "chat" => {
+            let resume: Option<Option<str>> = .None
+            let harness: Option<str> = .None
+            let i: u64 = 0
+            while i < rest.len() {
+                let (flag, value) = if rest[i].starts_with("--") && cut(rest[i], "=") is .Some(p) { (p.0.clone(), Option.Some(p.1.clone())) } else { (rest[i].clone(), Option<str>.None) }
+                if flag.starts_with("-r") && flag.len() > 2 { value = .Some(flag[2..flag.len()].clone()); flag = "-r" }
+                i += 1
+                if value.is_none() && i < rest.len() && !rest[i].starts_with("-") { value = .Some(rest[i].clone()); i += 1 }
+                if flag == "-r" || flag == "--resume" { resume = .Some(value) }
+                else if flag == "--harness" && value.is_some() { harness = value }
+                else if flag == "-h" || flag == "--help" { out(CHAT_HELP); return 0 }
+                else { return usage("unexpected argument '$flag' found") }
+            }
+            chat_run(agent_root()?, resume, harness)?
+        }
+        other => return usage("unrecognized subcommand '$other'")
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { Sys } {
+        // A closed pipe is an error to handle, not a reason to die.
+        std.sys.Process.ignore_sigpipe()
+        try { command(std.os.args())? } catch { e => { eline("error: ${e.text}"); 1 } }
+    }
+}

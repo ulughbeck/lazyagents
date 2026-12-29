@@ -1,0 +1,125 @@
+/// Locate installed executables and check their versions.
+namespace lazyagents
+
+pub fn find_command(name: str) -> Option<str> needs { Sys } {
+    if name.contains("/") && is_file(name) { return .Some(name.clone()) }
+    for dir in (env("PATH") ?? "").split(":") {
+        let p = if dir.is_empty() { name.clone() } else { pjoin(dir, name) }
+        if is_file(p) { return .Some(p) }
+    }
+    .None
+}
+
+pub fn require_runtime(h: Harness) -> str needs { Sys } fails { Error } {
+    let .Some(p) = find_command(h.command()) else { fail err("${h.display_name()} is not installed or is not on PATH") }
+    p
+}
+
+/// `major.minor.patch`, and 1 for a release or 0 for a prerelease, which sorts before it.
+pub fn parse_version(raw: str) -> Option<(u64, u64, u64, u64)> {
+    let v = raw.trim()
+    while v.starts_with("v") { v = v[1..v.len()].clone() }
+    v = v.split("+")[0].clone()
+    let release: u64 = if v.contains("-") { 0 } else { 1 }
+    let parts = v.split("-")[0].split(".")
+    if parts.len() != 3 { return .None }
+    let n: Vec<u64> = []
+    for p in parts { n.push((try std.num.parse_u64(p)).ok()?) }
+    .Some((n[0], n[1], n[2], release))
+}
+
+pub fn meets_floor(version: str, floor: str) -> bool {
+    let .Some(v) = parse_version(version) else { return false }
+    let .Some(f) = parse_version(floor) else { return false }
+    !(newer(f, v))
+}
+
+/// Whether `a` is a later version than `b`.
+pub fn newer(a: (u64, u64, u64, u64), b: (u64, u64, u64, u64)) -> bool {
+    if a.0 != b.0 { return a.0 > b.0 }
+    if a.1 != b.1 { return a.1 > b.1 }
+    if a.2 != b.2 { return a.2 > b.2 }
+    a.3 > b.3
+}
+
+/// Rejects a runtime older than the release lazyagents was verified with. An unknown version is
+/// allowed: the session start reports real failures.
+priv fn check_version(name: str, path: str, floor: str) needs { Sys } fails { Error } {
+    let .Some(output) = probe_output(Spawn { program: path.clone(), args: ["--version"], output: .Pipe }, 5_000 * MS) else { return }
+    for w in output.split_whitespace() {
+        if parse_version(w).is_none() { continue }
+        let version = w.trim_matches("v")
+        ensure(meets_floor(version, floor), "$name $version is older than $floor, the oldest release lazyagents supports. Update $name and try again")?
+        return
+    }
+}
+
+/// How to start a harness, and what its session needs.
+pub struct Launch {
+    pub harness: Harness
+    pub program: str
+    pub args: Vec<str>
+    pub env: Vec<(str, str)>
+    pub remove_env: Vec<str>
+    pub meta: Option<std.json.Value>
+    /// Instructions sent with the standard ACP `systemPrompt` field.
+    pub system_prompt: Option<str>
+    pub adapter_version: Option<str>
+    /// A shared lock on the adapter release, or -1.
+    pub lease: i32
+    pub elicitation: bool
+    /// Written by Pi's permission hook. Removed even when the adapter fails before the check.
+    pub marker: Option<str>
+}
+
+pub fn Launch.new(h: Harness) -> Launch {
+    Launch {
+        harness: h, program: "", args: [], env: [], remove_env: [], meta: .None, system_prompt: .None, adapter_version: .None,
+        lease: -1, elicitation: false, marker: .None,
+    }
+}
+
+pub fn Launch.prefers_preview(l: Launch) -> bool {
+    if l.harness.adapter() is .Some(spec) && l.adapter_version is .Some(v) { return spec.preview_versions.contains(v) }
+    false
+}
+
+pub fn Launch.verify_startup(mut l: Launch) needs { Sys } fails { Error } {
+    if !(l.harness is .Pi) { return }
+    let gone: Result<(), Error> = try remove_file(l.marker.clone() ?? "")
+    ensure(gone.is_ok(), "Pi did not load the permission hook. Update Pi before using this adapter")?
+    l.marker = .None
+}
+
+pub fn Launch.cleanup(mut l: Launch) needs { Sys } {
+    unlock_raw(l.lease)
+    l.lease = -1
+    if l.marker is .Some(m) { remove_quiet(m) }
+    l.marker = .None
+}
+
+pub fn launch(root: str, id: str, instruction: str) -> Launch needs { Sys } fails { Error } {
+    let h = harness_get(id)?
+    let .Some(native) = find_command(h.command()) else { fail err("${h.display_name()} is no longer installed or is not on PATH") }
+    if h.min_runtime_version() is .Some(floor) { check_version(h.display_name(), native, floor)? }
+    let l = Launch.new(h)
+    l.program = native.clone()
+    let entry = ""
+    if h.adapter() is .Some(spec) {
+        let found = adapter_executable(root, h, spec)?
+        entry = found.path.clone()
+        l.adapter_version = .Some(found.version.clone())
+        l.lease = found.lease
+    }
+    let done: Result<(), Error> = try {
+        launch_options(mut l, root, native, instruction)?
+        if !entry.is_empty() {
+            let .Some(node) = find_command("node") else { fail err("node is required to run the ACP adapter") }
+            check_version("Node.js", node, "22.19.0")?
+            let _ = try l.args.insert(0, entry.clone())
+            l.program = node
+        }
+    }
+    if done is .Err(e) { l.cleanup(); fail e.clone() }
+    l
+}

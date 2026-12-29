@@ -1,0 +1,86 @@
+/// Text rules shared by storage and display.
+namespace lazyagents
+
+pub fn is_control(c: std.text.Char) -> bool {
+    let u: u32 = c
+    u < 32 || (u >= 127 && u < 160)
+}
+
+/// Drops control characters, except line breaks and tabs.
+pub fn sanitize(s: str) -> str {
+    let clean = true
+    let raw: [u8] = s
+    for b in raw { if (b < 32 && b != '\n' && b != '\t') || b == 127 || b == 0xC2 { clean = false; break } }
+    if clean { return s.clone() }
+    let out = std.text.Builder.with_capacity(s.len())
+    for c in s.chars() {
+        let u: u32 = c
+        if u == 10 || u == 9 || !is_control(c) { out.push_char(c) }
+    }
+    std.text.Builder.finish(move out)
+}
+
+pub fn has_control(s: str) -> bool {
+    for c in s.chars() { if is_control(c) { return true } }
+    false
+}
+
+/// Joins the words with single spaces.
+pub fn squeeze(s: str) -> str { std.text.join(s.split_whitespace(), " ") }
+
+pub fn first_chars(s: str, n: u64) -> str {
+    let at: u64 = 0
+    let left = n
+    while at < s.len() && left > 0 {
+        at += s.decode_char(at).len
+        left -= 1
+    }
+    s[0..at].clone()
+}
+
+pub fn ceil_boundary(s: str, at: u64) -> u64 {
+    if at >= s.len() { return s.len() }
+    let i = at
+    while !s.is_char_boundary(i) { i += 1 }
+    i
+}
+
+pub fn blank(s: str) -> bool { s.trim_view().is_empty() }
+
+pub fn has_space(s: str) -> bool {
+    for c in s.chars() { if std.text.is_whitespace(c) { return true } }
+    false
+}
+
+pub fn ends_line(s: str) -> bool { s.ends_with("\n") }
+
+/// Rust's `str::lines`: no empty last line, and `\r\n` counts as one break.
+pub fn text_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    let b: [u8] = s
+    while at < b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), '\n')
+        let stop = if end > at && end < b.len() && b[end - 1] == '\r' { end - 1 } else { end }
+        out.push(s[at..stop].clone())
+        at = end + 1
+    }
+    out
+}
+
+/// The text before and after the first `sep`.
+pub fn cut(s: str, sep: str) -> Option<(str, str)> {
+    let at: Result<u64, NotFound> = try s.find(sep)
+    let .Ok(i) = at else { return .None }
+    .Some((s[0..i].clone(), s[i + sep.len()..s.len()].clone()))
+}
+
+pub fn after(s: str, prefix: str) -> Option<str> { (try s.strip_prefix(prefix)).ok() }
+pub fn before(s: str, suffix: str) -> Option<str> { (try s.strip_suffix(suffix)).ok() }
+
+pub fn opt_eq(a: Option<str>, b: str) -> bool { if a is .Some(x) { x == b } else { false } }
+
+pub fn plural(n: u64, one: str, many: str) -> str { if n == 1 { one.clone() } else { many.clone() } }
+
+/// Rust's `{:?}` for ordinary names.
+pub fn quoted(s: str) -> str { std.json.encode(s) }

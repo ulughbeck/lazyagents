@@ -1,0 +1,220 @@
+/// The keyboard side of the terminal: raw mode, signals and decoded keys.
+namespace lazyagents
+
+@derive(Copy, Eq)
+pub struct Key {
+    /// A Unicode scalar, or one of `terminal.KEY_*`.
+    pub code: u32
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+}
+
+pub enum Input {
+    Nothing
+    Key(Key)
+    Paste(str)
+    Focus(bool)
+    Resize
+}
+
+pub struct Tty {
+    stream: terminal.InputStream
+    rx: std.bytes.Bytes
+    /// The mode to put back. Set while raw.
+    cooked: Option<std.sys.TtyMode>
+    /// Reports SIGINT and SIGWINCH as readable. -1 until chat or a prompt needs it.
+    pub signals: i32
+    pub interrupted: bool
+    pub resized: bool
+    /// Keyboard enhancement and focus reports are on.
+    enhanced: bool
+    pub closed: bool
+    /// Typing that arrived during the startup probe.
+    held: Vec<Input>
+    // Replies to the startup probe.
+    pub foreground: Option<u32>
+    pub background: Option<u32>
+    pub has_status: bool
+    pub has_graphics: bool
+}
+
+pub fn Tty.new() -> Tty {
+    Tty {
+        stream: terminal.input_stream(), rx: std.bytes.Bytes.new(), cooked: .None, signals: -1, interrupted: false, resized: false,
+        enhanced: false, closed: false, held: [], foreground: .None, background: .None, has_status: false, has_graphics: false,
+    }
+}
+
+const SIGWINCH: i32 = 28
+
+/// Takes SIGINT and SIGWINCH out of band. From here on Ctrl-C is an event.
+pub fn Tty.watch_signals(mut t: Tty) needs { Sys } {
+    if t.signals >= 0 { return }
+    t.signals = open_signals() ?? -1
+}
+
+priv fn open_signals() -> i32 needs { Sys } fails { std.os.Errno } {
+    if std.os.target() is .Linux {
+        let set = std.sys.SigSet { words: [0; 16] }
+        set.words[0] = (1u64 << 1) | (1u64 << 27)
+        let old = std.sys.SigSet { words: [0; 16] }
+        let _ = std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut set, mut old)
+        // SFD_CLOEXEC and SFD_NONBLOCK.
+        return std.os.EpollSys.signalfd(-1, set, 0x80800)?
+    }
+    if std.os.target() is .MacOs {
+        // kqueue also reports signals that the process ignores.
+        let _ = std.sys.ProcSys.signal(std.os.SIGINT, std.sys.SIG_IGN)
+        let kq = std.os.KqueueSys.kqueue()?
+        let _ = std.os.Libc.fcntl(kq, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+        let receipt = std.os.Kevent64.zero()
+        for s in [std.os.SIGINT, SIGWINCH] {
+            let change = std.os.Kevent64.change(s.to_u64(), std.os.EVFILT_SIGNAL, std.os.EV_ADD | std.os.EV_CLEAR, 0)
+            let _ = std.os.KqueueSys.kevent64_one(kq, change, 1, mut receipt, 0, 0, .None)?
+        }
+        return kq
+    }
+    -1
+}
+
+priv fn next_signal(fd: i32) -> i32 needs { Sys } {
+    if std.os.target() is .Linux {
+        let info = std.os.SignalfdSiginfo { words: [0; 32] }
+        let n: Result<i64, std.os.Errno> = try std.os.EpollSys.signalfd_read(fd, mut info, 128)
+        return if n is .Ok(k) && k == 128 { info.words[0].to_i32() } else { 0 }
+    }
+    if std.os.target() is .MacOs {
+        let ev = std.os.Kevent64.zero()
+        let n: Result<i32, std.os.Errno> = try std.os.KqueueSys.kevent64_one(fd, std.os.Kevent64.zero(), 0, mut ev, 1, 0, .Some(std.os.Timespec { sec: 0, nsec: 0 }))
+        return if n is .Ok(k) && k == 1 { ev.ident.to_i32() } else { 0 }
+    }
+    0
+}
+
+/// Moves waiting signals into the flags.
+pub fn Tty.take_signals(mut t: Tty) needs { Sys } {
+    if t.signals < 0 { return }
+    loop {
+        let s = next_signal(t.signals)
+        if s == 0 { return }
+        if s == std.os.SIGINT { t.interrupted = true } else { t.resized = true }
+        continue
+    }
+}
+
+/// Columns and rows.
+pub fn term_size() -> (u64, u64) needs { std.os.Libc } {
+    for fd in [1i32, 0, 2] {
+        let w: Result<std.sys.Winsize, std.os.Errno> = try std.os.term_winsize(fd)
+        if w is .Ok(s) && s.cols > 0 { return (s.cols.to_u64(), std.num.max<u64>(s.rows.to_u64(), 1)) }
+    }
+    (80, 24)
+}
+
+/// Raw input. `keep_output` leaves normal newline output on, for printing during a turn.
+/// What was typed ahead stays.
+pub fn Tty.raw(mut t: Tty, keep_output: bool) needs { Sys } fails { Error } {
+    let mode = std.sys.TtyMode { words: [0; 9] }
+    try {
+        let _ = Native.tcgetattr(0, mut mode)?
+        let cooked = if t.cooked is .Some(c) { c } else { mode }
+        let raw = std.sys.TtyMode { words: cooked.words }
+        Native.cfmakeraw(mut raw)
+        if keep_output {
+            if std.os.linux() { raw.words[0] = (raw.words[0] & 0xffff_ffff) | (cooked.words[0] & 0xffff_ffff_0000_0000) } else { raw.words[1] = cooked.words[1] }
+        }
+        let _ = Native.tcsetattr(0, std.os.TCSANOW, raw)?
+        t.cooked = .Some(cooked)
+    } catch { e => fail errno_err(e, "could not read keys") }
+}
+
+pub fn Tty.cook(mut t: Tty) needs { Sys } {
+    let .Some(mode) = t.cooked else { return }
+    let _ = try Native.tcsetattr(0, std.os.TCSANOW, mode)
+    t.cooked = .None
+}
+
+/// Only change keyboard modes while raw input is on.
+pub fn Tty.enhance(mut t: Tty, on: bool) needs { Sys } {
+    if on == t.enhanced || !fancy() { return }
+    t.enhanced = on
+    out(if on { "\u{1b}[>1u\u{1b}[?1004h" } else { "\u{1b}[?1004l\u{1b}[<1u" })
+}
+
+/// Reads what the keyboard has sent, without waiting.
+pub fn Tty.fill(mut t: Tty) needs { Sys } {
+    while !t.closed && wait_readable([0], 0)[0] {
+        if (read_raw(0, mut t.rx) ?? 0) == 0 { t.closed = true }
+    }
+}
+
+/// When a lone Escape stops being the start of a longer sequence.
+pub fn Tty.deadline(t: Tty) -> u64 { t.stream.wait_deadline(std.u64.MAX) }
+
+/// Decodes what has arrived but keeps typing for later.
+pub fn Tty.hold_typing(mut t: Tty) needs { std.sys.Clock } {
+    loop {
+        let i = t.decode_next()
+        if i is .Nothing { return }
+        t.held.push(move i)
+        continue
+    }
+}
+
+/// The next decoded input, from bytes already read.
+pub fn Tty.next(mut t: Tty) -> Input needs { std.sys.Clock } {
+    if t.held.len() > 0 { return (try t.held.remove(0)).ok() ?? .Nothing }
+    t.decode_next()
+}
+
+pub fn Tty.decode_next(mut t: Tty) -> Input needs { std.sys.Clock } {
+    loop {
+        let ev = terminal.decode(mut t.stream, t.rx, now())
+        match ev {
+            .None => { terminal.compact_input(mut t.stream, mut t.rx); return .Nothing }
+            .Key { code, mods, kind, .. } => {
+                if kind == terminal.KEY_RELEASE { continue }
+                // The decoder reads a line feed as Enter. In raw mode it is Ctrl-J.
+                let from = t.stream.cursor.last_span
+                if code == terminal.KEY_ENTER && from.len == 1 && t.rx.view_of()[from.off.to_u64()] == '\n' { return .Key(Key { code: 106, ctrl: true }) }
+                return .Key(Key {
+                    code, ctrl: mods & terminal.MOD_CTRL != 0, alt: mods & terminal.MOD_ALT != 0, shift: mods & terminal.MOD_SHIFT != 0,
+                })
+            }
+            .Paste(span) => return .Paste(std.text.from_utf8_lossy(span_of(t.rx, span)))
+            .Focus(gained) => return .Focus(gained)
+            .Resize { .. } => return .Resize
+            .Foreground(rgb) => t.foreground = .Some(brightness(rgb))
+            .Background { rgb, .. } => if rgb is .Some(c) { t.background = .Some(brightness(c)) }
+            .Unknown(span) => {
+                let raw = std.text.from_utf8_lossy(span_of(t.rx, span))
+                if raw.contains("]7501;?") { t.has_status = true }
+                if raw.contains("_Gi=31;OK") { t.has_graphics = true }
+            }
+            _ => {}
+        }
+        continue
+    }
+}
+
+priv fn span_of(b: std.bytes.Bytes, s: std.bytes.Span) -> Vec<u8> { b.view_of()[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()].to_vec() }
+
+priv fn brightness(rgb: u32) -> u32 { (2126 * ((rgb >> 16) & 255) + 7152 * ((rgb >> 8) & 255) + 722 * (rgb & 255)) / 10000 }
+
+/// Drops everything typed so far, so that it cannot answer the next prompt.
+pub fn Tty.discard(mut t: Tty) needs { Sys } {
+    t.fill()
+    t.rx.clear()
+    t.held = []
+    t.stream = terminal.input_stream()
+}
+
+pub fn Key.is(k: Key, c: str) -> bool { !k.ctrl && !k.alt && k.code == c.decode_char(0).c }
+pub fn Key.ctrl_with(k: Key, c: str) -> bool { k.ctrl && k.code == c.decode_char(0).c }
+pub fn Key.is_escape(k: Key) -> bool { k.code == terminal.KEY_ESCAPE }
+/// A key that types text.
+pub fn Key.text(k: Key) -> Option<str> {
+    if k.ctrl || k.alt || k.code < 32 || (k.code >= 57344 && k.code <= 63743) || k.code == 127 { return .None }
+    .Some(std.text.from_scalar(k.code))
+}

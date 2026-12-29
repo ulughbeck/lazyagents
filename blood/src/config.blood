@@ -1,0 +1,261 @@
+/// The agent folder and `.agents/agent.json`.
+namespace lazyagents
+
+pub const VERSION: str = "0.3.0"
+
+pub struct Paths {
+    pub state: str
+    pub config: str
+    pub mcp: str
+    pub skills: str
+    pub runtime: str
+    pub sessions: str
+    pub soul: str
+}
+
+pub fn paths(root: str) -> Paths {
+    let state = pjoin(root, ".agents")
+    Paths {
+        config: "$state/agent.json", mcp: "$state/mcps.json", skills: "$state/skills",
+        runtime: "$state/runtime", sessions: "$state/sessions", soul: "$state/SOUL.md", state,
+    }
+}
+
+@derive(Eq)
+pub struct ModelSettings {
+    pub model: Option<str> = .None
+    pub thinking: Option<str> = .None
+    /// Values for the agent's `model_config` options, sorted by option id. Strings and booleans.
+    pub extra: Vec<(str, std.json.Value)> = []
+}
+
+pub struct AgentConfig {
+    pub name: str
+    pub color: Option<str>
+    pub slug: str
+    pub description: str
+    pub harness: str
+    pub harness_settings: Vec<(str, ModelSettings)>
+    pub settings: ModelSettings
+    pub permissions: Vec<Approval>
+    pub full_access: bool
+    pub draft: str
+    pub idle_timeout: u64
+}
+
+/// A saved "always allow". `scope` is stored as it was asked.
+pub struct Approval {
+    pub harness: str
+    pub label: str
+    pub scope: std.json.Value
+}
+
+const COLORS: [(str, str); 20] = [
+    ("red", "1;91"), ("green", "1;92"), ("yellow", "1;93"), ("blue", "1;94"), ("magenta", "1;95"),
+    ("cyan", "1;96"), ("orange", "1;38;5;208"), ("coral", "1;38;5;209"), ("pink", "1;38;5;212"),
+    ("rose", "1;38;5;211"), ("violet", "1;38;5;141"), ("lavender", "1;38;5;183"), ("purple", "1;38;5;135"),
+    ("teal", "1;38;5;80"), ("turquoise", "1;38;5;45"), ("mint", "1;38;5;121"), ("lime", "1;38;5;154"),
+    ("gold", "1;38;5;220"), ("amber", "1;38;5;214"), ("sky", "1;38;5;117"),
+]
+
+pub fn color_code(name: str) -> Option<str> {
+    for c in COLORS { if c.0 == name { return .Some(c.1.clone()) } }
+    .None
+}
+
+pub fn random_color() -> str needs { std.sys.Random, std.sys.Clock } {
+    let id = std.uuid.Sequence {}
+    let made: Result<std.Uuid, std.os.Errno> = try id.next()
+    COLORS[(made.ok() ?? std.Uuid.nil()).lo % 20].0.clone()
+}
+
+pub fn sort_pairs<T>(mut v: Vec<(str, T)>) { v.sort_by { a, b => a.0.cmp(b.0) } }
+
+/// `.None` when a value is neither text nor a switch, which `agent.json` does not allow.
+priv fn read_extra(v: Option<view std.json.Value>) -> Option<Vec<(str, std.json.Value)>> {
+    let .Some(x) = v else { return .Some([]) }
+    if !x.is_object() { return .None }
+    let all = members(x)
+    for m in all { if !m.1.is_str() && !m.1.is_bool() { return .None } }
+    sort_pairs(mut all)
+    .Some(move all)
+}
+
+priv fn opt_text(v: std.json.Value, key: str) -> Option<Option<str>> {
+    let .Some(x) = v.get_view(key) else { return .Some(.None) }
+    if x.is_null() { return .Some(.None) }
+    let .Some(s) = x.as_str() else { return .None }
+    .Some(.Some(s))
+}
+
+pub fn read_settings(v: std.json.Value) -> Option<ModelSettings> {
+    if !v.is_object() { return .None }
+    let model = opt_text(v, "model")?
+    let thinking = opt_text(v, "thinking")?
+    let extra = read_extra(v.get_view("model_config"))?
+    .Some(ModelSettings { model, thinking, extra })
+}
+
+pub fn extra_json(extra: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let f = Fields.new()
+    for e in extra { f.add(e.0, e.1.clone()) }
+    Fields.finish(move f)
+}
+
+pub fn ModelSettings.to_json(s: ModelSettings) -> std.json.Value {
+    let f = Fields.new()
+    f.add("model", jopt(s.model))
+    f.add("thinking", jopt(s.thinking))
+    if s.extra.len() > 0 { f.add("model_config", extra_json(s.extra)) }
+    Fields.finish(move f)
+}
+
+pub fn Approval.to_json(a: Approval) -> std.json.Value { jobj([("harness", jstr(a.harness)), ("label", jstr(a.label)), ("scope", a.scope.clone())]) }
+
+pub fn AgentConfig.new(name: str, slug: str, description: str, harness: str) -> AgentConfig {
+    AgentConfig {
+        name: name.clone(), color: .None, slug: slug.clone(), description: description.clone(), harness: harness.clone(),
+        harness_settings: [], settings: ModelSettings {}, permissions: [], full_access: true, draft: "", idle_timeout: 300,
+    }
+}
+
+/// `.None` when a required field is missing or a field has the wrong shape.
+pub fn AgentConfig.from_json(v: std.json.Value) -> Option<AgentConfig> {
+    let name = text_at(v, "name")?
+    let slug = text_at(v, "slug")?
+    let description = text_at(v, "description")?
+    let c = AgentConfig.new(name, slug, description, text_at(v, "harness")?)
+    c.color = opt_text(v, "color")?
+    if c.color is .Some(k) && color_code(k).is_none() { return .None }
+    c.settings = read_settings(v)?
+    if v.get_view("harness_settings") is .Some(h) {
+        if !h.is_object() { return .None }
+        for m in members(h) { c.harness_settings.push((m.0.clone(), read_settings(m.1)?)) }
+        sort_pairs(mut c.harness_settings)
+    }
+    if v.get_view("permissions") is .Some(list) {
+        if !list.is_array() { return .None }
+        for p in elems(.Some(list)) {
+            let scope = p.get_view("scope")?
+            if !scope.is_object() { return .None }
+            c.permissions.push(Approval { harness: text_at(p, "harness")?, label: text_at(p, "label")?, scope: scope.to_owned() })
+        }
+    }
+    if v.get_view("permission_mode") is .Some(m) {
+        let mode = m.as_str()?
+        if mode != "ask" && mode != "full_access" { return .None }
+        c.full_access = mode == "full_access"
+    }
+    if v.get_view("draft") is .Some(d) { c.draft = d.as_str()? }
+    if v.get_view("idle_timeout") is .Some(t) {
+        c.idle_timeout = t.as_u64()?
+        if c.idle_timeout == 0 { return .None }
+    }
+    .Some(move c)
+}
+
+pub fn AgentConfig.to_json(c: AgentConfig) -> std.json.Value {
+    let f = Fields.new()
+    f.add("name", jstr(c.name))
+    if c.color is .Some(k) { f.add("color", jstr(k)) }
+    f.add("slug", jstr(c.slug))
+    f.add("description", jstr(c.description))
+    f.add("harness", jstr(c.harness))
+    if c.harness_settings.len() > 0 {
+        let all = Fields.new()
+        for h in c.harness_settings { all.add(h.0, h.1.to_json()) }
+        f.add("harness_settings", Fields.finish(move all))
+    }
+    f.add("model", jopt(c.settings.model))
+    f.add("thinking", jopt(c.settings.thinking))
+    if c.settings.extra.len() > 0 { f.add("model_config", extra_json(c.settings.extra)) }
+    if c.permissions.len() > 0 { f.add("permissions", jlist([p.to_json() for p in c.permissions])) }
+    f.add("permission_mode", jstr(if c.full_access { "full_access" } else { "ask" }))
+    if !c.draft.is_empty() { f.add("draft", jstr(c.draft)) }
+    f.add("idle_timeout", jnum(c.idle_timeout))
+    Fields.finish(move f)
+}
+
+/// Each harness keeps its own model settings.
+pub fn AgentConfig.select_harness(mut c: AgentConfig, harness: str) {
+    if c.harness == harness { return }
+    let saved = ModelSettings {}
+    if c.harness_settings.find_index({ h => h.0 == harness }) is .Some(i) {
+        saved = c.harness_settings[i].1.clone()
+        let _ = try c.harness_settings.remove(i)
+    }
+    let old = std.mem.replace(mut c.harness, harness.clone())
+    let settings = std.mem.replace(mut c.settings, move saved)
+    c.harness_settings.push((move old, move settings))
+    sort_pairs(mut c.harness_settings)
+}
+
+pub fn load_config(root: str) -> AgentConfig needs { std.sys.Fs } fails { Error } {
+    let p = paths(root).config
+    let bytes = read_bytes(p)?
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(bytes)
+    let .Ok(v) = parsed else { fail err("$p is not valid agent configuration") }
+    let .Some(c) = AgentConfig.from_json(v) else { fail err("$p is not valid agent configuration") }
+    c
+}
+
+pub fn write_config(root: str, v: std.json.Value) needs { Sys } fails { Error } {
+    replace_file(paths(root).config, std.json.encode_pretty(v), 0o644, true)?
+}
+
+/// Edits the stored file, keeping fields that this version does not know.
+pub fn update_config(root: str, edit: (mut std.json.Value) -> ()) needs { Sys } fails { Error } {
+    let p = paths(root)
+    mkdirs(p.runtime)?
+    // Atomic replacement alone does not serialize writers in other terminals.
+    let lock = open_raw("${p.runtime}/settings.lock", std.os.O_CREAT | std.os.O_WRONLY, 0o644)?
+    defer unlock_raw(lock)
+    let _ = flock_raw(lock, .Exclusive)?
+    let v = read_json(p.config)?
+    edit(mut v)
+    write_config(root, v)?
+}
+
+pub fn save_draft(root: str, draft: str) needs { Sys } fails { Error } {
+    update_config(root) { mut v => put(mut v, "draft", jstr(draft)) }?
+}
+
+pub fn write_if_missing(p: str, text: str) needs { Sys } fails { Error } {
+    if lstat_of(p).is_some() { return }
+    let opened: Result<i32, Error> = try open_raw(p, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o644)
+    match opened {
+        .Ok(fd) => { defer close_raw(fd); write_raw(fd, text)? }
+        // Another process may have created it meanwhile.
+        .Err(e) => if lstat_of(p).is_none() { fail Error { kind: e.kind, text: "could not create $p: ${e.text}" } }
+    }
+}
+
+pub fn ensure_memory(state: str) needs { Sys } fails { Error } {
+    let old = "agent.json\nSOUL.md\nmcps.json\nruntime/\nsessions/\n"
+    let ignore = "$state/.gitignore"
+    // Upgrade only an exact copy of the previous generated rules.
+    if !is_symlink(ignore) && (read_text(ignore) ?? "") == old { write_file(ignore, "${old}MEMORY.md\n")? }
+    write_if_missing(ignore, "${old}MEMORY.md\n")?
+    write_if_missing("$state/MEMORY.md", "# Memory\n")?
+}
+
+pub fn create_structure(root: str) needs { Sys } fails { Error } {
+    let p = paths(root)
+    mkdirs(pjoin(root, "workspace"))?
+    mkdirs(p.skills)?
+    mkdirs(p.runtime)?
+    mkdirs(p.sessions)?
+    ensure_memory(p.state)?
+    write_if_missing(p.mcp, "[]\n")?
+}
+
+test "configuration keeps its shape and per-harness settings" {
+    let v = std.json.Value.parse("{\"name\":\"T\",\"slug\":\"t\",\"description\":\"d\",\"harness\":\"pi\",\"model\":\"m\",\"thinking\":null,\"model_config\":{\"z\":true,\"a\":\"1m\"}}")?
+    let .Some(c) = AgentConfig.from_json(v) else { assert false; return }
+    assert c.full_access && c.idle_timeout == 300 && c.settings.extra[0].0 == "a"
+    c.select_harness("codex")
+    assert c.settings.model.is_none() && c.harness_settings[0].0 == "pi"
+    c.select_harness("pi")
+    assert c.settings.model == .Some("m")
+    assert AgentConfig.from_json(std.json.Value.parse("{\"name\":\"T\"}")?).is_none()
+}

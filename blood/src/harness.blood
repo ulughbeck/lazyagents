@@ -1,0 +1,117 @@
+/// Supported harnesses and the behavior each one supplies.
+namespace lazyagents
+
+@derive(Copy, Eq)
+pub enum Harness { Codex, Claude, OpenCode, Antigravity, Pi }
+
+/// Every supported harness, in the order setup offers them.
+pub const HARNESSES: [Harness; 5] = [Harness.Codex, Harness.Claude, Harness.OpenCode, Harness.Antigravity, Harness.Pi]
+
+/// A pinned npm adapter that speaks ACP for a harness.
+pub struct AdapterSpec {
+    pub package: str
+    /// The verified release that setup and repair install into the shared cache.
+    pub version: str
+    /// The oldest tested release. Chat stops if the only adapter it finds is older.
+    pub min_version: str
+    /// Exclusive upper bound for fallback releases in the shared cache.
+    pub max_exclusive: str
+    /// Releases verified against ACP v2 preview. Others start with v1.
+    pub preview_versions: Vec<str>
+    pub binary: str
+}
+
+pub fn Harness.id(h: Harness) -> str {
+    match h { .Codex => "codex", .Claude => "claude", .OpenCode => "opencode", .Antigravity => "antigravity", .Pi => "pi" }
+}
+
+pub fn Harness.display_name(h: Harness) -> str {
+    match h { .Codex => "Codex", .Claude => "Claude Code", .OpenCode => "OpenCode", .Antigravity => "Antigravity", .Pi => "Pi" }
+}
+
+pub fn Harness.command(h: Harness) -> str {
+    match h { .Codex => "codex", .Claude => "claude", .OpenCode => "opencode", .Antigravity => "agy", .Pi => "pi" }
+}
+
+pub fn Harness.adapter(h: Harness) -> Option<AdapterSpec> {
+    match h {
+        .Codex => .Some(AdapterSpec {
+            package: "@agentclientprotocol/codex-acp", version: "2.16.1", min_version: "2.6.0", max_exclusive: "3.0.0",
+            preview_versions: ["2.16.0", "2.16.1"], binary: "codex-acp",
+        })
+        .Claude => .Some(AdapterSpec {
+            package: "@agentclientprotocol/claude-agent-acp", version: "0.118.0", min_version: "0.107.0", max_exclusive: "1.0.0",
+            preview_versions: ["0.118.0"], binary: "claude-agent-acp",
+        })
+        .Pi => .Some(AdapterSpec {
+            package: "pi-acp", version: "0.0.36", min_version: "0.0.36", max_exclusive: "0.1.0", preview_versions: [], binary: "pi-acp",
+        })
+        .OpenCode | .Antigravity => .None
+    }
+}
+
+/// Whether native resume can retain old instructions despite a new prompt.
+pub fn Harness.retains_instructions(h: Harness) -> bool { h is .Codex | .Claude | .Antigravity }
+
+/// The adapter bypasses ACP permissions for the built-in MCP tools.
+pub fn Harness.needs_builtin_approval(h: Harness) -> bool { h is .Codex | .Claude }
+
+/// agy resets the selected model and reasoning level on session/load.
+pub fn Harness.resets_model_on_resume(h: Harness) -> bool { h is .Antigravity }
+
+/// Saved approvals match the tool name instead of the exact request.
+pub fn Harness.approves_tool_names(h: Harness) -> bool { h is .Pi }
+
+/// The adapter's own "always allow" choice lasts only for the session.
+pub fn Harness.always_is_session_only(h: Harness) -> bool { h is .OpenCode | .Pi }
+
+/// The oldest native runtime release that works, read from `--version`.
+pub fn Harness.min_runtime_version(h: Harness) -> Option<str> {
+    match h { .Claude => .Some("2.1.327"), .Antigravity => .Some("1.5.15"), _ => .None }
+}
+
+pub fn harness_get(id: str) -> Harness fails { Error } {
+    for h in HARNESSES { if h.id() == id { return h } }
+    fail err("unsupported harness ${quoted(id)}")
+}
+
+pub fn harness_installed() -> Vec<Harness> needs { Sys } { [h for h in HARNESSES if find_command(h.command()).is_some()] }
+
+/// pi-acp sends the private permission hook through a generic confirm dialog.
+/// Restore tool identity and structured input for preview and saved rules.
+pub fn Harness.normalize_tool(h: Harness, mut call: std.json.Value) {
+    if !(h is .Pi) || !opt_eq(dig_str(call, ["rawInput", "method"]), "confirm") { return }
+    let .Some(name) = after(text_at(call, "title") ?? "", "Lazyagents tool: ") else { return }
+    let .Some(input) = jparse(dig_str(call, ["rawInput", "message"]) ?? "") else { return }
+    put(mut call, "name", jstr(name))
+    put(mut call, "title", jstr(name))
+    put(mut call, "rawInput", move input)
+}
+
+/// The folder names below `dir` that hold a SKILL.md, sorted.
+pub fn local_skills(dir: str) -> Vec<str> needs { Sys } fails { Error } {
+    if !is_dir(dir) { return [] }
+    let names = [e.name.clone() for e in list_dir(dir)? if is_file("$dir/${e.name}/SKILL.md")]
+    names.sort()
+    names
+}
+
+/// The owner's harness configuration directory: `$variable`, else `~/<fallback>`.
+pub fn owner_directory(variable: str, fallback: str) -> Option<str> needs { std.sys.Env } {
+    if env_full(variable) is .Some(v) { return .Some(v) }
+    let home = env("HOME")?
+    .Some(pjoin(home, fallback))
+}
+
+/// Links an owner file into the private runtime unless the runtime has its own copy.
+pub fn link_file(source: Option<str>, dest: str) needs { Sys } fails { Error } {
+    let from: Option<str> = if source is .Some(s) && is_file(s) { .Some(s.clone()) } else { .None }
+    if is_symlink(dest) {
+        let .Some(s) = from else { return remove_file(dest)? }
+        if (std.sys.Fs.read_link(dest) ?? "") != s {
+            let staged = "${pparent(dest)}/.link-${uuid7()}"
+            symlink(s, staged)?
+            rename(staged, dest)?
+        }
+    } else if from is .Some(s) && !exists(dest) { symlink(s, dest)? }
+}

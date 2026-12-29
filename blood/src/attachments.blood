@@ -1,0 +1,164 @@
+/// Files attached to a prompt.
+///
+/// `@path` and `@"path with spaces"` attach a file when the path names an existing file, and stay
+/// plain text otherwise. Relative paths resolve in `workspace/` first, then in the agent folder.
+namespace lazyagents
+
+const MAX_FILE: u64 = 5 * 1024 * 1024
+const MAX_TEXT: u64 = 512 * 1024
+const MAX_TOTAL: u64 = 10 * 1024 * 1024
+const MAX_COUNT: u64 = 10
+
+priv fn space(u: u32) -> bool { std.text.is_whitespace(std.text.Char(u)) }
+
+/// Reads a path from the start of `text`: quoted, or up to the first unescaped space. Gives the
+/// path, the bytes read, and whether it was quoted.
+priv fn mention_at(text: str) -> Option<(str, u64, bool)> {
+    if text.is_empty() { return .None }
+    let first: u32 = text.decode_char(0).c
+    if space(first) { return .None }
+    let quoted = first == 34 || first == 39
+    let path = ""
+    let at: u64 = if quoted { 1 } else { 0 }
+    while at < text.len() {
+        let d = text.decode_char(at)
+        let u: u32 = d.c
+        if quoted && u == first { return .Some((path, at + 1, true)) }
+        if !quoted && space(u) { return .Some((path, at, false)) }
+        at += d.len
+        if u != 92 || (quoted && first == 39) { path.push_char(d.c); continue }
+        if at >= text.len() { if quoted { return .None }; path.push("\\"); break }
+        let next = text.decode_char(at)
+        let n: u32 = next.c
+        at += next.len
+        let plain = if quoted { n == 34 || n == 92 } else { space(n) || n == 92 || n == 34 || n == 39 || n == 64 }
+        if !plain { path.push("\\") }
+        path.push_char(next.c)
+    }
+    if quoted { .None } else { .Some((path, at, false)) }
+}
+
+/// The paths written as `@path`, each with whether it was quoted. `@` counts only at the start of
+/// a word, so an email address is not a mention.
+priv fn mentions(text: str) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    let at: u64 = 0
+    let start = true
+    while at < text.len() {
+        let d = text.decode_char(at)
+        let u: u32 = d.c
+        at += d.len
+        let here = u == 64 && start
+        start = space(u) || u == 40
+        if here && mention_at(text[at..text.len()]) is .Some(m) {
+            at += m.1
+            start = false
+            if !m.0.is_empty() { out.push((m.0.clone(), m.2)) }
+        }
+    }
+    out
+}
+
+priv fn find_attachment(root: str, p: str) -> Option<str> needs { Sys } {
+    let tries: Vec<str> = if after(p, "~/") is .Some(rest) { [pjoin(env_full("HOME")?, rest)] } else { [pjoin(pjoin(root, "workspace"), p), pjoin(root, p)] }
+    for t in tries { if is_file(t) { return .Some(t.clone()) } }
+    .None
+}
+
+/// Turns a prompt into ACP prompt blocks: the text, then one block per attached file. The blocks
+/// hold file contents, so store the prompt text and not the blocks.
+pub fn prompt_blocks(folder: str, prompt: str, accepts: (bool, bool)) -> Vec<std.json.Value> needs { Sys } fails { Error } {
+    if prompt.is_empty() { return [] }
+    let blocks: Vec<std.json.Value> = [text_block(prompt)]
+    if !prompt.contains("@") { return blocks }
+    let root = resolve(folder)?
+    let seen: Vec<str> = []
+    let total: u64 = 0
+    for m in mentions(prompt) {
+        // A sentence can end right after a path, so `@notes.md.` also means `notes.md`. Remove one
+        // character at a time, so `a.txt).` tries `a.txt)` before `a.txt`.
+        let p = m.0.clone()
+        let found = find_attachment(root, p)
+        while found.is_none() && !m.1 && p.len() > 0 && p.byte(p.len() - 1) < 128 && ".,;:!?)]}>'\"".contains(p[p.len() - 1..p.len()]) {
+            p = p[0..p.len() - 1].clone()
+            found = find_attachment(root, p)
+        }
+        let .Some(f) = found else { continue }
+        let file = resolve(f) catch { e => fail e.context("cannot attach $p") }
+        let .Some(name) = below(root, file) else { fail err("cannot attach $p: it is outside the agent folder") }
+        ensure(!sensitive(name), "cannot attach $p: it looks like a credential or runtime file")?
+        if seen.contains(file) { continue }
+        ensure(seen.len() < MAX_COUNT, "cannot attach $p: a prompt can have at most $MAX_COUNT attachments")?
+        let data = read_attachment(file, name)?
+        let size = data.len()
+        blocks.push(attachment_block(file, name, data, accepts)?)
+        total += size
+        ensure(total <= MAX_TOTAL, "cannot attach $name: the attachments are larger than 10 MiB together")?
+        seen.push(file)
+    }
+    blocks
+}
+
+priv fn read_attachment(file: str, name: str) -> Vec<u8> needs { Sys } fails { Error } {
+    let read: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Fs.read_regular_bounded(file, MAX_FILE)
+    match read {
+        .Ok(b) => b.view_of().to_vec()
+        .Err(e) => {
+            ensure(!(stat_of(file) is .Some(s) && s.len > MAX_FILE), "cannot attach $name: files can be at most 5 MiB")?
+            fail io_err(e, "cannot read $name")
+        }
+    }
+}
+
+/// The media type of an image, from its first bytes.
+priv fn image_type(b: [u8]) -> Option<str> {
+    if b.len >= 8 && b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G' && b[4] == 13 && b[5] == 10 && b[6] == 26 && b[7] == 10 { return .Some("image/png") }
+    if b.len >= 3 && b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff { return .Some("image/jpeg") }
+    if b.len >= 6 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8' && (b[4] == '7' || b[4] == '9') && b[5] == 'a' { return .Some("image/gif") }
+    if b.len >= 12 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P' { return .Some("image/webp") }
+    .None
+}
+
+priv fn text_type(file: str) -> str {
+    match (std.path.extension(file) ?? "").lower() {
+        "md" | "markdown" => "text/markdown"
+        "json" => "application/json"
+        "html" | "htm" => "text/html"
+        "csv" => "text/csv"
+        "xml" => "application/xml"
+        "yaml" | "yml" => "application/yaml"
+        "toml" => "application/toml"
+        "svg" => "image/svg+xml"
+        _ => "text/plain"
+    }
+}
+
+priv fn resource_block(move r: std.json.Value) -> std.json.Value { jobj([("type", jstr("resource")), ("resource", move r)]) }
+
+priv fn attachment_block(file: str, name: str, data: Vec<u8>, accepts: (bool, bool)) -> std.json.Value fails { Error } {
+    let uri = jstr(file_uri(file))
+    if image_type(data) is .Some(mime) {
+        ensure(accepts.0, "cannot attach $name: this agent does not accept images")?
+        return jobj([("type", jstr("image")), ("mimeType", jstr(mime)), ("data", jstr(base64(data))), ("uri", move uri)])
+    }
+    if data.len() >= 5 && data[0] == '%' && data[1] == 'P' && data[2] == 'D' && data[3] == 'F' && data[4] == '-' {
+        ensure(accepts.1, "cannot attach $name: this agent does not accept PDF files")?
+        return resource_block(jobj([("uri", move uri), ("mimeType", jstr("application/pdf")), ("blob", jstr(base64(data)))]))
+    }
+    let text = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => "\u{0}" }
+    ensure(!text.contains("\u{0}"), "cannot attach $name: unsupported binary file; attach PNG, JPEG, GIF, or WebP images, PDF files, or UTF-8 text files")?
+    ensure(text.len() <= MAX_TEXT, "cannot attach $name: text files can be at most 512 KiB")?
+    if accepts.1 { return resource_block(jobj([("uri", move uri), ("mimeType", jstr(text_type(file))), ("text", jstr(text))])) }
+    // The fence is longer than every run of backticks in the file, so the file cannot close it.
+    let longest: u64 = 2
+    let run: u64 = 0
+    let raw: [u8] = text
+    for b in raw { if b == '`' { run += 1; longest = std.num.max<u64>(longest, run) } else { run = 0 } }
+    let fence = "`".repeat(longest + 1)
+    text_block("Attached file $name:\n$fence\n$text${if ends_line(text) { "" } else { "\n" }}$fence")
+}
+
+test "mentions stop at spaces, quotes and escapes" {
+    assert mentions("see @a.md, (@b) x@c.d @\"e f\" @'g' @h\\ i @") == [("a.md,", false), ("b)", false), ("e f", true), ("g", true), ("h i", false)]
+    assert mentions("@\"open") == []
+}

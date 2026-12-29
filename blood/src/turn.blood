@@ -1,0 +1,395 @@
+/// One prompt, from sending it to its stop reason.
+namespace lazyagents
+
+@derive(Copy, Eq)
+pub enum TurnEnd { Finished, Cancelled }
+
+/// Fails unless the turn ended normally.
+priv fn check_stop(r: std.json.Value) fails { Error } {
+    let reason = text_at(r, "stopReason") ?? ""
+    let text = match reason {
+        "end_turn" => return
+        "cancelled" => fail Error.of(.StopCancelled, "Turn cancelled.")
+        "max_tokens" => "Response truncated at the token limit."
+        "max_turn_requests" => "Turn stopped at the model request limit."
+        "refusal" => "The agent refused to continue."
+        "error" => "The agent stopped: ${dig_str(r, ["error", "message"]) ?? "unknown error"}"
+        _ => "Missing or unsupported ACP stop reason: ${(some_value(r, "stopReason") ?? .Null).encode()}"
+    }
+    fail Error.of(.StopFailed, sanitize(text))
+}
+
+priv fn no_reason(r: std.json.Value) -> bool { some_value(r, "stopReason").is_none() }
+
+/// Opens the socket on which the built-in tools ask for approval. Each prompt gets its own queue,
+/// including after an interruption. -1 when the harness asks by itself.
+pub fn Client.listen(c: Client) -> i32 needs { Sys } fails { Error } {
+    let .Some(dir) = c.approvals else { return -1 }
+    try { std.os.into_raw(std.sys.Unix.listen("$dir/ask", 16)?) } catch { e => fail io_err(e, "could not listen for approvals") }
+}
+
+pub fn Client.unlisten(c: Client, mut fd: i32) needs { Sys } {
+    if fd < 0 { return }
+    close_raw(fd)
+    fd = -1
+    if c.approvals is .Some(dir) { remove_quiet("$dir/ask") }
+}
+
+/// Sends a prompt and gives the complete assistant answer. Fails with `Interrupted` when the user
+/// stops the turn.
+pub fn App.prompt(mut a: App, mut c: Client, blocks: Vec<std.json.Value>, idle_limit: Option<u64>) -> str needs { Sys } fails { Error } {
+    a.updates = Updates {}
+    c.turn = Turn { monitor: c.harness.monitor(c.cwd, c.session) }
+    let socket = c.listen()?
+    let done: Result<std.json.Value, Error> = try {
+        let id = c.send("session/prompt", jobj([("sessionId", jstr(c.session)), ("prompt", jlist(blocks.clone()))]))?
+        c.pending = .Some(id)
+        c.messages = Map.new()
+        a.run_prompt(mut c, id, idle_limit, mut socket)?
+    }
+    c.unlisten(mut socket)
+    let response = match move done {
+        .Ok(r) => r.clone()
+        .Err(e) => fail e.clone()
+    }
+    let answer = a.finish_updates()?
+    // ACP v2 permits an idle transition without a stop reason.
+    if !c.caps.preview || !no_reason(response) { check_stop(response)? }
+    if c.turn.provider_error is .Some(text) { fail Error.of(.StopFailed, text.clone()) }
+    answer
+}
+
+priv fn unconfirmed(why: Option<str>) -> Notice {
+    Notice { severity: .Warning, title: "Steering was not confirmed. Check the restored draft before resending.", description: why.clone() }
+}
+
+pub fn App.run_prompt(mut a: App, mut c: Client, id: i64, idle_limit: Option<u64>, mut socket: i32) -> std.json.Value needs { Sys } fails { Error } {
+    let limit = idle_limit ?? 0
+    let deadline = if limit > 0 { now() + limit } else { std.u64.MAX }
+    let steer_deadline = std.u64.MAX
+    let check_at = now()
+    loop {
+        let finished = c.turn.acknowledged && c.turn.idle.is_some()
+        // V2 steering can start new work before its acknowledgement.
+        if c.turn.idle.is_some() { c.unlisten(mut socket) } else if c.turn.active && socket < 0 { socket = c.listen()? }
+        // An idle agent can still owe a steering acknowledgement. New activity ends this final wait
+        // and restores normal inactivity timing.
+        if finished && c.turn.steer.is_some() { if steer_deadline == std.u64.MAX { steer_deadline = now() + CANCEL_LIMIT } } else { steer_deadline = std.u64.MAX }
+        if c.turn.steer.is_none() {
+            a.send_steers(mut c)?
+            if finished && c.turn.steer.is_none() { return finish_turn(mut c) }
+        }
+        // Only complete messages reset inactivity. Typing a draft does not extend a stalled turn,
+        // and a human answering a form is untimed.
+        let until = std.num.min<u64>(deadline, steer_deadline)
+        if c.turn.monitor.is_some() { until = std.num.min<u64>(until, check_at) }
+        let message = a.receive(mut c, until, socket, true)?
+        if message.is_none() {
+            if socket >= 0 && wait_readable([socket], 0)[0] {
+                a.answer_builtin(mut c, socket)?
+                if limit > 0 { deadline = now() + limit }
+            }
+            if a.turn_input()? is .Some(text) { c.turn.waiting.push(text) }
+            let t = now()
+            if c.turn.monitor.clone() is .Some(m) && t >= check_at {
+                let watch = m.clone()
+                let failure = watch.read_error()
+                c.turn.monitor = .Some(watch)
+                check_at = t + 150 * MS
+                if failure is .Some(f) {
+                    if f.permanent {
+                        let _ = a.cancel_pending(mut c) catch { e => fail e.context(f.message) }
+                        fail Error.of(.StopFailed, f.message.clone())
+                    }
+                    a.notice(Notice { severity: .Warning, title: f.message.clone(), description: .Some("${c.harness.display_name()} is retrying.") })?
+                }
+            }
+            if t >= steer_deadline {
+                a.notice(unconfirmed(.None))?
+                return finish_turn(mut c)
+            }
+            if t >= deadline {
+                let _ = a.cancel_pending(mut c) catch { e => fail Error.of(.Timeout { ready: false }, "agent did not stop after cancellation; restart chat: ${e.text}") }
+                fail Error.of(.Timeout { ready: true }, "agent exceeded the configured inactivity limit")
+            }
+            continue
+        }
+        let .Some(m) = message else { continue }
+        let response = a.dispatch(mut c, m, c.turn.idle.is_some())?
+        if limit > 0 { deadline = now() + limit }
+        let .Some(r) = response else { continue }
+        if id_is(r.id, id) {
+            let result = outcome_of(r) catch { e => {
+                if !c.caps.preview && e.is_cancelled() { c.turn.acknowledged = true }
+                c.pending = .None
+                fail e
+            } }
+            if c.caps.preview { ensure(result.is_object(), "invalid ACP v2 prompt acknowledgement")? } else { c.turn.idle = .Some(result) }
+            c.turn.acknowledged = true
+        } else if c.turn.steer.clone() is .Some(s) && id_is(r.id, s.0) {
+            c.turn.steer = .None
+            let result: Result<std.json.Value, Error> = try outcome_of(r)
+            let queued: Option<bool> = match result {
+                // The final idle update may precede this acknowledgement.
+                .Ok(v) => if c.caps.preview || str_is(v, "outcome", "injected") { .Some(false) } else if str_is(v, "outcome", "promptRequired") { .Some(true) } else { .None }
+                .Err(e) => if e.kind is .Protocol { code, .. } && code == -32601 { c.caps.steering = false; .Some(true) } else { .None }
+            }
+            if queued is .Some(q) { a.steered(s.1, q)? } else {
+                // A failed or ambiguous acknowledgement must never cause an automatic retry. Leave
+                // the submitted line in the draft.
+                a.notice(unconfirmed(if result is .Err(e) { .Some(e.text.clone()) } else { .None }))?
+                c.turn.waiting = []
+                c.caps.steering = false
+            }
+        }
+        continue
+    }
+}
+
+priv fn finish_turn(mut c: Client) -> std.json.Value {
+    c.pending = .None
+    std.mem.replace(mut c.turn.idle, .None) ?? .Null
+}
+
+/// Delivers what the user typed during the turn, or queues it for the next one.
+pub fn App.send_steers(mut a: App, mut c: Client) needs { Sys } fails { Error } {
+    while c.turn.steer.is_none() && c.turn.waiting.len() > 0 {
+        let text = (try c.turn.waiting.remove(0)).ok() ?? ""
+        if c.turn.idle.is_some() || !c.caps.steering { a.steered(text, true)?; continue }
+        let made: Result<Vec<std.json.Value>, Error> = try prompt_blocks(a.root, text, a.accepts)
+        match move made {
+            .Err(e) => a.notice(warning(e.text.clone()))?
+            .Ok(blocks) => {
+                let params = jobj([("sessionId", jstr(c.session)), ("prompt", jlist(blocks.clone()))])
+                if !c.caps.preview { put(mut params, "_meta", jobj([("steering", jobj([("idleBehavior", jstr("promptRequired"))]))])) }
+                let id = c.send(if c.caps.preview { "session/prompt" } else { "_session/steering" }, params)?
+                c.turn.steer = .Some((id, text))
+            }
+        }
+    }
+}
+
+/// Stops the pending prompt and drains messages until its response arrives.
+pub fn App.cancel_pending(mut a: App, mut c: Client) -> std.json.Value needs { Sys } fails { Error } {
+    if c.turn.acknowledged && !c.caps.preview && c.turn.idle.is_some() { return finish_turn(mut c) }
+    let .Some(id) = c.pending else { fail err("the prompt was interrupted before it was sent; restart chat") }
+    let params = jobj([("sessionId", jstr(c.session))])
+    c.peer.notify("session/cancel", params)
+    c.flush()?
+    let until = now() + CANCEL_LIMIT
+    loop {
+        if c.caps.preview && c.turn.acknowledged && c.turn.idle.is_some() { return finish_turn(mut c) }
+        let .Some(m) = a.receive(mut c, until, -1, false)? else { fail err("the agent did not stop within five seconds; restart chat") }
+        let .Some(r) = a.dispatch(mut c, m, true)? else { continue }
+        if !id_is(r.id, id) { continue }
+        let result: Result<std.json.Value, Error> = try outcome_of(r)
+        if c.caps.preview && result.is_ok() { c.turn.acknowledged = true; continue }
+        let stopped = result is .Err(e) && e.is_cancelled()
+        if !c.caps.preview && (result.is_ok() || stopped) { c.turn.acknowledged = true }
+        c.pending = .None
+        if stopped { return jobj([("stopReason", jstr("cancelled"))]) }
+        match result {
+            .Ok(v) => return v.clone()
+            .Err(e2) => fail e2.clone()
+        }
+    }
+}
+
+/// Stops an interrupted prompt before another turn can start.
+pub fn App.cancel_prompt(mut a: App, mut c: Client) -> TurnEnd needs { Sys } fails { Error } {
+    let r = a.cancel_pending(mut c)?
+    if str_is(r, "stopReason", "cancelled") || (c.caps.preview && no_reason(r)) { return .Cancelled }
+    check_stop(r)?
+    .Finished
+}
+
+// ---- the keyboard during a turn ----
+
+/// Hands the keyboard to the turn. The editor steers instead of starting prompts.
+pub fn App.begin_turn_input(mut a: App) needs { Sys } fails { Error } {
+    a.tty.watch_signals()
+    a.tty.interrupted = false
+    if !a.term { return }
+    a.tty.raw(true)?
+    a.tty.enhance(true)
+    eout("\u{1b}[?2004h")
+    a.editor.steering = true
+    a.steers = []
+    a.board = Region {}
+    a.live = Live { active: true, size: term_size() }
+}
+
+/// Unconfirmed steers return to the editor, ahead of any unfinished typing.
+pub fn App.end_turn_input(mut a: App) needs { Sys } {
+    if !a.term { return }
+    a.hide_editor()
+    a.live.active = false
+    a.editor.steering = false
+    if a.steers.len() > 0 { a.editor.restore(a.turn_draft()); a.steers = [] }
+    if !a.editor.text.is_empty() { let _ = try a.draft_flush(a.editor.text) }
+    a.tty.enhance(false)
+    a.tty.cook()
+    eout("\u{1b}[?2004l\u{1b}[?25h\u{1b}[?2026l")
+}
+
+/// A submitted steer stays recoverable until its receipt is confirmed.
+pub fn App.turn_draft(a: App) -> str {
+    let all = a.steers.clone()
+    all.push(a.editor.text.clone())
+    all.retain({ l => !l.is_empty() })
+    std.text.join(all, "\n")
+}
+
+/// Handles keys and signals. Gives a submitted line, and fails with `Interrupted` on Esc, Ctrl-C
+/// or a signal.
+pub fn App.turn_input(mut a: App) -> Option<str> needs { Sys } fails { Error } {
+    if a.tty.interrupted { a.tty.interrupted = false; fail Error.of(.Interrupted, "operation interrupted") }
+    // Without a turn's editor, chat waits for the agent only.
+    if !a.live.active { return .None }
+    if a.tty.resized { a.tty.resized = false; a.fit_editor(true); a.redraw_editor() }
+    loop {
+        let revision = a.editor.revision
+        let action: Action = .Redraw
+        match a.tty.next() {
+            .Nothing => {
+                if a.tty.closed { fail Error.of(.Interrupted, "the terminal was closed") }
+                return .None
+            }
+            .Resize => a.fit_editor(true)
+            .Focus(gained) => if !gained { a.draft_flush(a.turn_draft())? }
+            .Paste(t) => a.editor.insert(t)
+            .Key(k) => {
+                if k.is_escape() || k.ctrl_with("c") { fail Error.of(.Interrupted, "operation interrupted") }
+                if copy_shortcut(k) is .Some(code) { let _ = copy_answer(a.answer, code); continue }
+                action = a.editor.key(k)
+            }
+        }
+        match action {
+            .None => {}
+            .Eof => fail Error.of(.Interrupted, "operation interrupted")
+            .Redraw => {
+                if revision != a.editor.revision { a.draft_changed(a.turn_draft()) }
+                a.redraw_editor()
+            }
+            .Submit => {
+                let line = a.editor.submit()
+                if blank(line) { a.draft_changed(a.turn_draft()); a.hide_editor(); continue }
+                a.steers.push(line.clone())
+                a.draft_flush(a.turn_draft())?
+                a.fit_editor(false)
+                a.board.finish(line, a.live.size, true)
+                a.live.visible = false
+                if parse_command(line.trim()) == .Some(.Harness) {
+                    a.steer_accepted(line)?
+                    a.notice(warning("Finish or cancel the current turn before switching harnesses."))?
+                    continue
+                }
+                return .Some(line)
+            }
+        }
+        continue
+    }
+}
+
+/// Forgets a delivered line. A previous delivery may have failed: never discard its draft when a
+/// later message is accepted or queued.
+pub fn App.steer_accepted(mut a: App, text: str) needs { Sys } fails { Error } {
+    if a.steers.find_index({ s => s == text }) is .Some(i) {
+        let _ = try a.steers.remove(i)
+        a.draft_flush(a.turn_draft())?
+    }
+}
+
+pub fn App.steered(mut a: App, text: str, queued: bool) needs { Sys } fails { Error } {
+    if queued { a.followups.push(text.clone()) } else if a.log is .Some(l) { l.message("user", text)? }
+    a.steer_accepted(text)?
+    a.notice(info(if queued { "Queued for the next turn." } else { "Instruction delivered." }))?
+}
+
+// ---- a whole turn in chat ----
+
+/// Sends one prompt and shows the answer. Fails only when chat must stop.
+pub fn App.chat_turn(mut a: App, mut c: Client, blocks: Vec<std.json.Value>, idle_seconds: u64) -> TurnEnd needs { Sys } fails { Error } {
+    a.display = Display.new(false)
+    a.display.waiting_since = now()
+    a.accepts = (c.caps.image, c.caps.embedded)
+    a.begin_turn_input()?
+    a.mode = .Turn
+    a.set_status(.Working)
+    for b in blocks { if str_is(b, "type", "image") && text_at(b, "data") is .Some(d) { show_encoded(d) } }
+    a.start_waiting()
+    a.redraw_editor()
+    let done: Result<str, Error> = try a.prompt(mut c, blocks, .Some(idle_seconds * 1000 * MS))
+    a.end_turn_input()
+    // Pending work must not run automatically after cancellation or failure.
+    if done.is_err() && a.followups.len() > 0 {
+        let held = std.text.join(a.followups, "\n")
+        a.followups = []
+        a.restore_prompt(held)?
+    }
+    let result: Result<TurnEnd, Error> = try a.settle_turn(mut c, done)
+    a.mode = .Idle
+    result?
+}
+
+pub fn App.settle_turn(mut a: App, mut c: Client, done: Result<str, Error>) -> TurnEnd needs { Sys } fails { Error } {
+    let failure: Error = err("")
+    match done {
+        .Ok(text) => {
+            a.end_output()
+            show_generated(text)
+            a.answer = text.clone()
+            a.log_end(c)?
+            if a.followups.len() == 0 { a.set_status(.Done) }
+            return .Finished
+        }
+        .Err(e) => failure = e.clone()
+    }
+    if failure.kind is .Interrupted {
+        let stopped: Result<TurnEnd, Error> = try a.cancel_prompt(mut c)
+        match stopped {
+            .Ok(how) => {
+                a.end_output()
+                if how is .Cancelled {
+                    if a.log is .Some(l) { l.failure("Turn cancelled.", "Cancelled by user", [])? }
+                    a.log_end(c)?
+                    say(a.term, LIGHT_GRAY, "Turn cancelled.\n")
+                    a.set_status(.Idle)
+                } else {
+                    say(a.term, LIGHT_GRAY, "Turn finished before cancellation.\n")
+                    a.log_end(c)?
+                    a.set_status(.Done)
+                }
+                return how
+            }
+            .Err(e) => failure = e.clone()
+        }
+    }
+    a.end_output()
+    a.set_status(if failure.is_cancelled() { .Idle } else { .Error })
+    let friendly = c.friendly(failure)
+    if a.log is .Some(l) { l.failure(friendly, failure.text, c.diagnostics)? }
+    a.log_end(c)?
+    if !a.term {
+        c.close(mut a)
+        fail if failure.is_stopped() { failure } else { failure.context(friendly) }
+    }
+    if failure.kind is .Timeout { ready } {
+        say(true, "31", "✗ ${failure.text}.\n")
+        if ready { return .Finished }
+    } else if failure.is_protocol() || failure.is_stopped() {
+        say(true, "31", "✗ $friendly\n")
+        return .Finished
+    }
+    c.close(mut a)
+    fail failure
+}
+
+pub fn App.log_end(a: App, c: Client) needs { Sys } fails { Error } { if a.log is .Some(l) { l.end_turn(c.turn.acknowledged)? } }
+
+/// Puts a prompt back in the idle editor, ahead of an unfinished draft.
+pub fn App.restore_prompt(mut a: App, text: str) needs { Sys } fails { Error } {
+    if !a.term { return }
+    a.editor.restore(if a.editor.text.is_empty() { text.clone() } else { "$text\n${a.editor.text}" })
+    a.draft_flush(a.editor.text)?
+}

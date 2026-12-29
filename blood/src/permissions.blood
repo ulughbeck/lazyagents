@@ -1,0 +1,86 @@
+/// Saved approvals.
+namespace lazyagents
+
+pub const REMEMBER: str = "lazyagents:remember"
+
+/// Member order does not matter when a saved request is compared with a new one.
+pub fn json_same(a: std.json.Value, b: std.json.Value) -> bool {
+    if a is .Object { keys, values } {
+        if !b.is_object() || b.len() != keys.len() { return false }
+        for i in 0..keys.len() {
+            let .Some(other) = b.get_view(keys[i]) else { return false }
+            if !json_same(values[i], other) { return false }
+        }
+        return true
+    }
+    if a is .List { items } {
+        if !b.is_array() || b.len() != items.len() { return false }
+        for i in 0..items.len() {
+            let .Some(other) = b.at_view(i) else { return false }
+            if !json_same(items[i], other) { return false }
+        }
+        return true
+    }
+    a == b
+}
+
+/// The rule that would cover `call`, or `.None` when nothing identifies the action.
+pub fn permission_candidate(h: Harness, call: std.json.Value) -> Option<Approval> {
+    if h.approves_tool_names() {
+        // Prefer the standard tool name. Older adapters send only `_meta.toolName`.
+        let name = text_at(call, "name") ?? ""
+        if name.is_empty() { name = dig_str(call, ["_meta", "toolName"]) ?? "" }
+        if name.is_empty() { return .None }
+        return .Some(Approval { harness: h.id(), label: name.clone(), scope: jobj([("type", jstr("tool")), ("name", jstr(name))]) })
+    }
+    // Match complete request data. A display title alone does not identify an action.
+    let has_input = if call.get_view("rawInput") is .Some(i) { !is_blank(i) } else { false }
+    let places = elems(call.get_view("locations"))
+    let has_paths = str_is(call, "kind", "edit") && places.len() > 0 && places.all({ p => !(text_at(p, "path") ?? "").is_empty() })
+    if (!has_input && !has_paths) || !call.is_object() { return .None }
+    let request = call.clone()
+    for k in ["toolCallId", "status", "rawOutput"] { drop_key(mut request, k) }
+    .Some(Approval { harness: h.id(), label: text_at(call, "title") ?? "tool request", scope: jobj([("type", jstr("request")), ("tool_call", move request)]) })
+}
+
+priv fn covers(rules: Vec<Approval>, a: Approval) -> bool { rules.any({ r => r.harness == a.harness && json_same(r.scope, a.scope) }) }
+
+pub fn permission_saved(root: str, a: Approval) -> bool needs { std.sys.Fs } fails { Error } { covers(load_config(root)?.permissions, a) }
+
+pub fn permission_remember(root: str, a: Approval) needs { Sys } fails { Error } {
+    let c = load_config(root)?
+    if covers(c.permissions, a) { return }
+    c.permissions.push(a.clone())
+    let all = jlist([p.to_json() for p in c.permissions])
+    update_config(root) { mut v => put(mut v, "permissions", all.clone()) }?
+}
+
+/// The choices to show: the adapter's own, with "always" named for what it does.
+pub fn permission_options(h: Harness, options: Vec<PermissionOption>, a: Approval) -> Vec<PermissionOption> {
+    let out: Vec<PermissionOption> = []
+    for o in options {
+        if o.kind != "allow_always" { out.push(o.clone()); continue }
+        if h.always_is_session_only() || o.id.lower().contains("session") || o.label.lower().contains("session") {
+            out.push(PermissionOption { id: o.id.clone(), kind: o.kind.clone(), label: "allow for this session" })
+        }
+    }
+    let label = if str_is(a.scope, "type", "tool") { "always allow" } else { "always allow this exact request" }
+    out.push(PermissionOption { id: REMEMBER, kind: "allow_always", label })
+    out
+}
+
+/// Saved approvals use a one-time response, so revoking a saved rule takes effect
+/// on the next request instead of leaving an extra approval cached in the harness.
+pub fn allow_once(options: Vec<PermissionOption>) -> Option<str> {
+    let ids = [o.id.clone() for o in options if o.kind == "allow_once"]
+    if ids.len() == 1 { .Some(ids[0].clone()) } else { .None }
+}
+
+test "member order does not change a saved request" {
+    let a = std.json.Value.parse("{\"a\":1,\"b\":[{\"x\":2,\"y\":3}]}")?
+    let b = std.json.Value.parse("{\"b\":[{\"y\":3,\"x\":2}],\"a\":1}")?
+    assert json_same(a, b)
+    assert !json_same(a, std.json.Value.parse("{\"a\":1}")?)
+    assert permission_candidate(.Codex, std.json.Value.parse("{\"title\":\"x\",\"rawInput\":{}}")?).is_none()
+    assert permission_candidate(.Pi, std.json.Value.parse("{\"_meta\":{\"toolName\":\"bash\"}}")?).is_some()
+}

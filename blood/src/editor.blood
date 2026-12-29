@@ -1,0 +1,374 @@
+/// The chat's text editor. It knows nothing about the screen.
+namespace lazyagents
+
+@derive(Copy, Eq)
+pub enum Action { None, Redraw, Submit, Eof }
+
+@derive(Copy, Eq)
+pub enum Command { Model, New, Status, Quit, Sessions, Harness }
+
+const COMMANDS: [(Command, str, str); 6] = [
+    (Command.Model, "/model", "select model and reasoning level"),
+    (Command.New, "/new", "start new conversation"),
+    (Command.Status, "/status", "show session status"),
+    (Command.Quit, "/quit", "exit"),
+    (Command.Sessions, "/sessions", "search and switch conversations"),
+    (Command.Harness, "/harness", "continue with another harness, or use --fresh"),
+]
+
+pub fn Command.takes_input(c: Command) -> bool { c is .Sessions | .Harness }
+
+pub fn parse_command(text: str) -> Option<Command> {
+    if text == "/exit" { return .Some(.Quit) }
+    let words = text.split_whitespace()
+    for c in COMMANDS { if c.1 == text || (c.0.takes_input() && words.len() > 0 && words[0] == c.1) { return .Some(c.0) } }
+    .None
+}
+
+pub struct Search {
+    query: str
+    text: str
+    cursor: u64
+    at: u64
+    index: u64
+    reverse: bool
+    failed: bool
+}
+
+pub struct Editor {
+    pub text: str
+    pub cursor: u64
+    pub selected: u64
+    /// During a turn, Enter sends the exact text. Never expand a slash command.
+    pub steering: bool
+    dismissed: bool
+    /// Changes with every edit.
+    pub revision: u64
+    history: Vec<str>
+    at: u64
+    saved: str
+    kill: str
+    undo: Vec<(str, u64)>
+    search: Option<Search>
+}
+
+priv fn clean(text: str) -> str { sanitize(text.replace("\r\n", "\n").replace("\r", "\n")) }
+
+pub fn Editor.new(history: Vec<str>, text: str) -> Editor {
+    let kept: Vec<str> = []
+    for h in history {
+        let line = clean(h)
+        if !blank(line) && parse_command(line.trim()).is_none() && !(kept.len() > 0 && kept[kept.len() - 1] == line) { kept.push(line) }
+    }
+    if kept.len() > 1000 { kept = kept.view_of()[kept.len() - 1000..kept.len()].to_vec() }
+    let t = clean(text)
+    Editor {
+        cursor: t.len(), text: t, selected: 0, steering: false, dismissed: false, revision: 0, at: kept.len(), history: kept,
+        saved: "", kill: "", undo: [], search: .None,
+    }
+}
+
+/// The commands that the menu offers, as indexes into `COMMANDS`.
+pub fn Editor.choices(e: Editor) -> Vec<u64> {
+    if e.steering || e.search.is_some() || e.dismissed || !e.text.starts_with("/") || has_space(e.text) { return [] }
+    [i for i in 0..COMMANDS.len() if COMMANDS[i].1.starts_with(e.text)]
+}
+
+pub fn Editor.checkpoint(mut e: Editor) {
+    if e.undo.len() == 100 { let _ = try e.undo.remove(0) }
+    e.undo.push((e.text.clone(), e.cursor))
+}
+
+pub fn Editor.changed(mut e: Editor) {
+    e.revision += 1
+    e.selected = 0
+    e.dismissed = false
+    // Insertion can join adjacent graphemes, including a combining mark or ZWJ.
+    let i: u64 = 0
+    while i < e.cursor { i = e.text.next_grapheme(i) }
+    e.cursor = i
+}
+
+pub fn Editor.insert(mut e: Editor, raw: str) {
+    let text = clean(raw)
+    if text.is_empty() { return }
+    if e.search is .Some(s) {
+        e.search = .Some(Search { query: "${s.query}$text", ..s.clone() })
+        e.find_history(false)
+        return
+    }
+    e.checkpoint()
+    e.text = splice(e.text, e.cursor, e.cursor, text)
+    e.cursor += text.len()
+    e.changed()
+}
+
+pub fn Editor.previous(e: Editor) -> u64 { if e.cursor == 0 { 0 } else { e.text.prev_grapheme(e.cursor) } }
+pub fn Editor.next(e: Editor) -> u64 { if e.cursor >= e.text.len() { e.text.len() } else { e.text.next_grapheme(e.cursor) } }
+
+pub fn Editor.word_left(e: Editor) -> u64 {
+    let i = e.cursor
+    let word = false
+    while i > 0 {
+        let from = e.text.prev_grapheme(i)
+        if blank(e.text[from..i]) { if word { break } } else { word = true }
+        i = from
+    }
+    i
+}
+
+pub fn Editor.word_right(e: Editor) -> u64 {
+    let i = e.cursor
+    let word = false
+    while i < e.text.len() {
+        let to = e.text.next_grapheme(i)
+        if blank(e.text[i..to]) { if word { break } } else { word = true }
+        i = to
+    }
+    i
+}
+
+pub fn Editor.remove(mut e: Editor, from: u64, to: u64, kill: bool) {
+    if from >= to { return }
+    e.checkpoint()
+    if kill { e.kill = e.text[from..to].clone() }
+    e.text = splice(e.text, from, to, "")
+    e.cursor = from
+    e.changed()
+}
+
+priv fn line_start(text: str, at: u64) -> u64 { if (try text[0..at].rfind("\n")).ok() is .Some(i) { i + 1 } else { 0 } }
+priv fn line_end(text: str, at: u64) -> u64 { if (try text.find_from("\n", at)).ok() is .Some(i) { i } else { text.len() } }
+
+pub fn Editor.browse(mut e: Editor, up: bool) {
+    let index = if up { e.at.saturating_sub(1) } else { std.num.min<u64>(e.at + 1, e.history.len()) }
+    if index == e.at { return }
+    if e.at == e.history.len() { e.saved = e.text.clone() }
+    e.checkpoint()
+    e.at = index
+    e.text = if index < e.history.len() { e.history[index].clone() } else { e.saved.clone() }
+    e.cursor = e.text.len()
+    e.changed()
+}
+
+/// The column after `text`, which starts at `from`. Every cluster takes at least one cell.
+priv fn display_column(text: str, from: u64) -> u64 {
+    let column = from
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.next_grapheme(at)
+        column += if text.byte(at) == '\t' { 8 - column % 8 } else { std.num.max<u64>(std.text.grapheme_width(text[at..end]), 1) }
+        at = end
+    }
+    column
+}
+
+pub fn Editor.vertical(mut e: Editor, up: bool) {
+    let start = line_start(e.text, e.cursor)
+    let end = line_end(e.text, e.cursor)
+    if (up && start == 0) || (!up && end == e.text.len()) { return e.browse(up) }
+    let from = if up { line_start(e.text, start - 1) } else { end + 1 }
+    let to = if up { start - 1 } else { line_end(e.text, end + 1) }
+    // The prompt takes two cells of the first line.
+    let column = display_column(e.text[start..e.cursor], if start == 0 { 2 } else { 0 })
+    let width: u64 = if from == 0 { 2 } else { 0 }
+    e.cursor = from
+    while e.cursor < to {
+        let next = e.text.next_grapheme(e.cursor)
+        width = display_column(e.text[e.cursor..next], width)
+        if width > column { break }
+        e.cursor = next
+    }
+}
+
+pub fn Editor.prompt(e: Editor) -> str {
+    let .Some(s) = e.search else { return if e.steering { "↳ " } else { "> " } }
+    "(${if s.failed { "failed " } else { "" }}${if s.reverse { "reverse" } else { "forward" }}-i-search)`${s.query}': "
+}
+
+/// Puts unacknowledged submissions back.
+pub fn Editor.restore(mut e: Editor, text: str) {
+    e.search = .None
+    e.text = text.clone()
+    e.cursor = text.len()
+    e.at = e.history.len()
+    e.saved = ""
+    e.undo = []
+    e.changed()
+}
+
+pub fn Editor.find_history(mut e: Editor, advance: bool) {
+    let .Some(s) = e.search.clone() else { return }
+    let found: Option<u64> = .None
+    if s.reverse {
+        let i = s.index + if advance { 0 } else { 1 }
+        while i > 0 && found.is_none() { i -= 1; if e.history[i].contains(s.query) { found = .Some(i) } }
+    } else {
+        let i = s.index + if advance { 1 } else { 0 }
+        while i < e.history.len() && found.is_none() { if e.history[i].contains(s.query) { found = .Some(i) }; i += 1 }
+    }
+    e.search = .Some(Search { failed: found.is_none(), index: found ?? s.index, ..s.clone() })
+    let .Some(i) = found else { return }
+    e.at = i
+    e.text = e.history[i].clone()
+    e.revision += 1
+    let want = e.text.find(s.query) ?? 0
+    // A match can start inside a grapheme. Keep the edit cursor safe.
+    let at: u64 = 0
+    while at < want && e.text.next_grapheme(at) <= want { at = e.text.next_grapheme(at) }
+    e.cursor = at
+}
+
+/// `.None` lets the key fall through to normal editing.
+pub fn Editor.search_key(mut e: Editor, k: Key) -> Option<Action> {
+    if k.ctrl_with("r") || k.ctrl_with("s") {
+        if e.history.len() == 0 { return .Some(.None) }
+        let advance = e.search.is_some()
+        let reverse = k.ctrl_with("r")
+        if !advance {
+            e.checkpoint()
+            if e.at == e.history.len() { e.saved = e.text.clone() }
+            e.search = .Some(Search {
+                query: "", text: e.text.clone(), cursor: e.cursor, at: e.at, index: if reverse { e.history.len() - 1 } else { 0 }, reverse, failed: false,
+            })
+        } else if e.search.clone() is .Some(s) { e.search = .Some(Search { reverse, ..s }) }
+        e.find_history(advance)
+        return .Some(.Redraw)
+    }
+    let s = e.search.clone()?
+    if k.ctrl_with("g") || k.ctrl_with("c") {
+        e.text = s.text.clone()
+        e.cursor = s.cursor
+        e.at = s.at
+        e.search = .None
+        e.revision += 1
+        return .Some(.Redraw)
+    }
+    if k.code == terminal.KEY_BACKSPACE || k.ctrl_with("h") {
+        let q = if s.query.is_empty() { "" } else { s.query[0..s.query.prev_grapheme(s.query.len())].clone() }
+        e.search = .Some(Search { query: q, ..s })
+        e.find_history(false)
+        return .Some(.Redraw)
+    }
+    if k.text() is .Some(t) { e.insert(t); return .Some(.Redraw) }
+    e.search = .None
+    if k.is_escape() { .Some(.Redraw) } else { .None }
+}
+
+pub fn Editor.key(mut e: Editor, k: Key) -> Action {
+    if e.search_key(k) is .Some(a) { return a }
+    if (k.code == terminal.KEY_ENTER && (k.alt || k.shift)) || k.ctrl_with("j") { e.insert("\n"); return .Redraw }
+    let menu = e.choices()
+    if !k.ctrl && !k.alt && menu.len() > 0 {
+        if k.code == terminal.KEY_UP { e.selected = (e.selected + menu.len() - 1) % menu.len(); return .Redraw }
+        if k.code == terminal.KEY_DOWN { e.selected = (e.selected + 1) % menu.len(); return .Redraw }
+        if k.is_escape() { e.dismissed = true; return .Redraw }
+        if k.code == terminal.KEY_ENTER { return .Submit }
+        if k.code == terminal.KEY_TAB {
+            let c = COMMANDS[menu[e.selected]]
+            let full = if c.0.takes_input() { "${c.1} " } else { c.1.clone() }
+            if e.text != full { e.checkpoint(); e.text = full; e.changed() }
+            e.cursor = e.text.len()
+            return .Redraw
+        }
+    }
+    e.edit_key(k)
+}
+
+pub fn Editor.edit_key(mut e: Editor, k: Key) -> Action {
+    let c = k.code
+    let end = e.text.len()
+    let word = k.ctrl || k.alt
+    if c == terminal.KEY_ENTER { return .Submit }
+    else if k.is_escape() || k.ctrl_with("c") { e.remove(0, end, true) }
+    else if k.ctrl_with("d") { if e.text.is_empty() { return .Eof }; e.remove(e.cursor, e.next(), false) }
+    else if c == terminal.KEY_BACKSPACE && word || k.ctrl_with("w") { e.remove(e.word_left(), e.cursor, true) }
+    else if c == terminal.KEY_BACKSPACE || k.ctrl_with("h") { e.remove(e.previous(), e.cursor, false) }
+    else if c == terminal.KEY_DELETE { e.remove(e.cursor, if k.ctrl { e.word_right() } else { e.next() }, false) }
+    else if c == terminal.KEY_LEFT || k.ctrl_with("b") { e.cursor = if c == terminal.KEY_LEFT && word { e.word_left() } else { e.previous() } }
+    else if c == terminal.KEY_RIGHT || k.ctrl_with("f") { e.cursor = if c == terminal.KEY_RIGHT && word { e.word_right() } else { e.next() } }
+    else if k.alt && c == 98 { e.cursor = e.word_left() }
+    else if k.alt && c == 102 { e.cursor = e.word_right() }
+    else if k.alt && c == 100 { e.remove(e.cursor, e.word_right(), true) }
+    else if c == terminal.KEY_HOME || k.ctrl_with("a") { e.cursor = if c == terminal.KEY_HOME && k.ctrl { 0 } else { line_start(e.text, e.cursor) } }
+    else if c == terminal.KEY_END || k.ctrl_with("e") { e.cursor = if c == terminal.KEY_END && k.ctrl { end } else { line_end(e.text, e.cursor) } }
+    else if c == terminal.KEY_UP { e.vertical(true) }
+    else if c == terminal.KEY_DOWN { e.vertical(false) }
+    else if k.ctrl_with("p") { e.browse(true) }
+    else if k.ctrl_with("n") { e.browse(false) }
+    else if k.alt && c == 60 { e.cursor = 0 }
+    else if k.alt && c == 62 { e.cursor = end }
+    else if k.ctrl_with("u") { e.remove(line_start(e.text, e.cursor), e.cursor, true) }
+    else if k.ctrl_with("k") {
+        let stop = line_end(e.text, e.cursor)
+        e.remove(e.cursor, if stop == e.cursor { e.next() } else { stop }, true)
+    }
+    else if k.ctrl_with("y") { e.insert(e.kill.clone()) }
+    else if k.ctrl_with("_") || k.ctrl_with("7") || k.ctrl_with("/") {
+        if (try e.undo.pop()).ok() is .Some(u) { e.text = u.0.clone(); e.cursor = u.1; e.changed() }
+    }
+    else if k.ctrl_with("t") { e.transpose() }
+    else if k.ctrl_with("l") { }
+    else if c == terminal.KEY_TAB { e.insert("\t") }
+    else if k.text() is .Some(t) { e.insert(t) }
+    else { return .None }
+    .Redraw
+}
+
+pub fn Editor.transpose(mut e: Editor) {
+    if e.cursor == 0 { return }
+    let end = if e.cursor == e.text.len() { e.cursor } else { e.next() }
+    let right = e.text.prev_grapheme(end)
+    if right == 0 { return }
+    let left = e.text.prev_grapheme(right)
+    e.checkpoint()
+    e.text = splice(e.text, left, end, "${e.text[right..end]}${e.text[left..right]}")
+    e.cursor = end
+    e.changed()
+}
+
+/// Takes the line and remembers it.
+pub fn Editor.submit(mut e: Editor) -> str {
+    let menu = e.choices()
+    let line = if e.selected < menu.len() { COMMANDS[menu[e.selected]].1.clone() } else { e.text.clone() }
+    let repeat = e.history.len() > 0 && e.history[e.history.len() - 1] == line
+    if !blank(line) && parse_command(line.trim()).is_none() && !repeat {
+        e.history.push(line.clone())
+        if e.history.len() > 1000 { let _ = try e.history.remove(0) }
+    }
+    e.restore("")
+    line
+}
+
+test "editing keeps graphemes whole" {
+    let e = Editor.new([], "")
+    e.insert("ae\u{301}👩🏽‍💻")
+    let _ = e.key(Key { code: terminal.KEY_BACKSPACE })
+    assert e.text == "ae\u{301}"
+    let _ = e.key(Key { code: terminal.KEY_BACKSPACE })
+    assert e.text == "a"
+    let _ = e.key(Key { code: 95, ctrl: true })
+    assert e.text == "ae\u{301}"
+}
+
+test "history, search and the menu" {
+    let e = Editor.new(["first", "/status", "second", "second"], "draft")
+    let up = Key { code: terminal.KEY_UP }
+    let _ = e.key(up)
+    assert e.text == "second"
+    let _ = e.key(up)
+    assert e.text == "first"
+    let _ = e.key(Key { code: terminal.KEY_DOWN })
+    let _ = e.key(Key { code: terminal.KEY_DOWN })
+    assert e.text == "draft"
+    let _ = e.key(Key { code: 114, ctrl: true })
+    e.insert("fir")
+    assert e.text == "first" && e.prompt() == "(reverse-i-search)`fir': "
+    let _ = e.key(Key { code: 103, ctrl: true })
+    assert e.text == "draft"
+    e.restore("/s")
+    assert e.choices().len() == 2
+    let _ = e.key(Key { code: terminal.KEY_TAB })
+    assert e.text == "/status"
+    assert e.submit() == "/status" && e.text.is_empty()
+}

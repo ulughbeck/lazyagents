@@ -1,0 +1,214 @@
+/// Everything that outlives a single step of a command: the terminal, the spinner, the editor
+/// and the timers. All waiting goes through `App.wait`, which keeps them alive.
+namespace lazyagents
+
+/// Who receives what the agent does during a request.
+@derive(Copy, Eq)
+pub enum Mode {
+    /// Setup and probes: ignore events and cancel requests.
+    Silent
+    /// A control request: keep notices for later.
+    Collect
+    /// Between turns: show notices, log compactions.
+    Idle
+    Turn
+}
+
+pub struct App {
+    pub root: str
+    pub term: bool
+    pub tty: Tty
+    pub mode: Mode
+    pub notices: Vec<Notice>
+    pub spinner: Option<Spinner>
+    pub log: Option<SessionLog>
+    pub display: Display
+    pub editor: Editor
+    pub board: Region
+    pub live: Live
+    /// Esc and Ctrl-C give up on the current operation.
+    pub abortable: bool
+    pub draft: Draft
+    pub status: Option<Status>
+    /// When to repeat the OSC 9 progress report, while it is on.
+    pub progress_due: Option<u64>
+    /// Submitted while a turn ran, for the next one.
+    pub followups: Vec<str>
+    /// Submitted steers without a receipt. They stay recoverable in the draft.
+    pub steers: Vec<str>
+    pub answer: str
+    /// Image and embedded context support, for steering attachments.
+    pub accepts: (bool, bool)
+    pub updates: Updates
+    /// Piped stdin that has been read but not used.
+    pub lines: std.bytes.Bytes
+    pub ended: bool
+}
+
+pub fn App.new(root: str) -> App needs { Sys } {
+    App {
+        root: root.clone(), term: interactive(), tty: Tty.new(), mode: .Silent, notices: [], spinner: .None, log: .None,
+        display: Display.new(false), editor: Editor.new([], ""), board: Region {}, live: Live.new(), abortable: false, draft: Draft {}, status: .None, progress_due: .None,
+        followups: [], steers: [], answer: "", accepts: (false, false), updates: Updates {}, lines: std.bytes.Bytes.new(), ended: false,
+    }
+}
+
+// ---- waiting ----
+
+/// Waits until one of `fds` is readable or `until` passes. Timers run meanwhile. The keyboard and
+/// signals are watched too: with `keys`, input ends the wait early.
+pub fn App.wait(mut a: App, fds: [i32], until: u64, keys: bool) -> Vec<bool> needs { Sys } {
+    let all: Vec<i32> = [a.tty.signals, if keys && a.term && !a.tty.closed { 0 } else { -1 }]
+    for f in fds { all.push(f) }
+    loop {
+        a.tick()
+        let t = now()
+        let stop = std.num.min<u64>(until, a.next_timer())
+        if keys { stop = std.num.min<u64>(stop, a.tty.deadline()) }
+        let ready = wait_readable(all, stop.saturating_sub(t))
+        if ready[0] { a.tty.take_signals() }
+        if ready[1] { a.tty.fill() }
+        let hit = [ready[i + 2] for i in 0..fds.len()]
+        let done = hit.any({ h => h }) || now() >= until || ready[1] || (keys && (a.tty.interrupted || a.tty.resized || now() >= a.tty.deadline()))
+        if done { return hit }
+        continue
+    }
+}
+
+pub fn App.next_timer(a: App) -> u64 {
+    let t = std.u64.MAX
+    if a.spinner is .Some(s) { t = std.num.min<u64>(t, s.due) }
+    if a.draft.due is .Some(d) { t = std.num.min<u64>(t, d) }
+    if a.progress_due is .Some(p) { t = std.num.min<u64>(t, p) }
+    t
+}
+
+pub fn App.tick(mut a: App) needs { Sys } {
+    let t = now()
+    if a.spinner is .Some(s) && t >= s.due { a.draw_spinner() }
+    if a.draft.due is .Some(d) && t >= d { a.save_draft_now() }
+    if a.progress_due is .Some(p) && t >= p {
+        out("\u{1b}]9;4;3\u{7}")
+        a.progress_due = .Some(t + 1000 * MS)
+    }
+}
+
+// ---- spinner ----
+
+pub struct Spinner {
+    message: str
+    started: u64
+    due: u64
+    frame: u64
+    /// Counts time next to the message.
+    timed: Option<bool>
+}
+
+const FRAMES: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+/// Shows temporary progress in a terminal, or a plain status line in a pipe.
+pub fn App.spin(mut a: App, message: str) needs { Sys } {
+    if !std.sys.Stdio.is_tty(2) { eline(message); return }
+    a.spinner = .Some(Spinner { message: message.clone(), started: now(), due: 0, frame: 0, timed: .None })
+    a.tick()
+}
+
+/// A gray line with the elapsed time. `tool` names running tools instead of thinking.
+pub fn App.spin_timed(mut a: App, message: str, tool: bool, since: u64) needs { Sys } {
+    a.spinner = .Some(Spinner { message: message.clone(), started: since, due: 0, frame: 0, timed: .Some(tool) })
+    a.tick()
+}
+
+pub fn App.spin_stop(mut a: App) needs { Sys } {
+    if a.spinner.is_none() { return }
+    a.spinner = .None
+    eout("\r\u{1b}[2K")
+}
+
+pub fn App.draw_spinner(mut a: App) needs { Sys } {
+    let .Some(s) = a.spinner.clone() else { return }
+    let mark = FRAMES[s.frame % FRAMES.len()]
+    let seconds = (now() - s.started) / 1_000_000_000
+    let text = match s.timed {
+        .None => "$mark ${s.message}"
+        .Some(tool) => if tool { "○ ${s.message} · ${short_time(seconds)}" } else { "$mark ${s.message} for ${short_time(seconds)} ..." }
+    }
+    text = fit(text, term_size().0)
+    eout(if s.timed.is_some() { "\r\u{1b}[2K\u{1b}[${color(LIGHT_GRAY)}m$text\u{1b}[0m" } else { "\r\u{1b}[2K$text" })
+    a.spinner = .Some(Spinner { due: now() + 100 * MS, frame: s.frame + 1, ..s })
+}
+
+priv fn short_time(s: u64) -> str {
+    let t = ""
+    if s >= 3600 { t.push("${s / 3600}h ") }
+    if s >= 60 { t.push("${s / 60 % 60}m ") }
+    t.push("${s % 60}s")
+    t
+}
+
+// ---- cancelling an operation that owns the terminal ----
+
+/// Reads cancellation keys until `App.cancel_end`. Piped runs watch SIGINT.
+pub fn App.cancel_begin(mut a: App) needs { Sys } fails { Error } {
+    a.tty.watch_signals()
+    a.tty.interrupted = false
+    if a.term { a.tty.raw(true)? }
+}
+
+/// Whether Esc or Ctrl-C arrived.
+pub fn App.cancelled(mut a: App) -> bool needs { Sys } {
+    let hit = a.tty.interrupted
+    if a.term {
+        a.tty.fill()
+        loop {
+            match a.tty.next() {
+                .Nothing => break
+                .Key(k) => if k.is_escape() || k.ctrl_with("c") { hit = true }
+                _ => {}
+            }
+            continue
+        }
+    }
+    hit
+}
+
+/// Keys typed during the operation must not answer the next prompt.
+pub fn App.cancel_end(mut a: App) needs { Sys } {
+    a.tty.interrupted = false
+    if a.term { a.tty.discard(); a.tty.cook() }
+}
+
+// ---- saving the draft ----
+
+/// The unsent text in `agent.json`, written shortly after typing pauses.
+pub struct Draft {
+    pending: str = ""
+    due: Option<u64> = .None
+    saved: str = ""
+}
+
+pub fn App.draft_changed(mut a: App, text: str) needs { Sys } {
+    if text.is_empty() && !a.draft.saved.is_empty() {
+        a.draft.pending = ""
+        a.save_draft_now()
+        return
+    }
+    a.draft.pending = text.clone()
+    a.draft.due = if text == a.draft.saved { .None } else { .Some(now() + 400 * MS) }
+}
+
+pub fn App.save_draft_now(mut a: App) needs { Sys } {
+    let done: Result<(), Error> = try save_draft(a.root, a.draft.pending)
+    if done.is_ok() {
+        a.draft.saved = a.draft.pending.clone()
+        a.draft.due = .None
+    } else { a.draft.due = .Some(now() + 400 * MS) }
+}
+
+pub fn App.draft_flush(mut a: App, text: str) needs { Sys } fails { Error } {
+    if !a.term { return }
+    a.draft.due = .None
+    save_draft(a.root, text)?
+    a.draft.saved = text.clone()
+    a.draft.pending = text.clone()
+}

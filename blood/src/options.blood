@@ -1,0 +1,116 @@
+/// Session config options: models, reasoning levels and other settings that agents offer.
+namespace lazyagents
+
+@derive(Copy, Eq)
+pub enum OptionKind { Model, Thinking }
+
+pub struct OptionChoice {
+    pub value: str
+    pub label: str
+    pub description: Option<str>
+}
+
+/// A session config option of a type this client supports. A switch has no choices.
+pub struct ConfigOption {
+    pub id: str
+    pub name: str
+    pub category: Option<str>
+    /// Text for a select option, a boolean for a switch.
+    pub value: std.json.Value
+    pub choices: Vec<OptionChoice>
+}
+
+/// The value as `agent.json` readers and `/status` show it.
+pub fn value_text(v: std.json.Value) -> str {
+    match v {
+        .Bool(on) => if on { "on" } else { "off" }
+        .Str(t) => t.clone()
+        _ => v.encode()
+    }
+}
+
+pub fn ConfigOption.is_switch(o: ConfigOption) -> bool { o.value.is_bool() }
+
+pub fn ConfigOption.current_label(o: ConfigOption) -> str {
+    let now = value_text(o.value)
+    for c in o.choices { if c.value == now { return c.label.clone() } }
+    now
+}
+
+pub fn ConfigOption.cursor(o: ConfigOption) -> u64 {
+    let now = value_text(o.value)
+    o.choices.find_index({ c => c.value == now }) ?? 0
+}
+
+pub fn ConfigOption.menu(o: ConfigOption) -> Vec<Choice> {
+    [Choice { label: if c.description is .Some(d) && !d.is_empty() { "${c.label} - $d" } else { c.label.clone() } } for c in o.choices]
+}
+
+/// The saved value in the option's own terms, when the agent still offers it. Older Codex
+/// adapters exposed fast-mode as a switch. Never silently select a more expensive tier when
+/// the saved one is unavailable.
+pub fn ConfigOption.saved_value(o: ConfigOption, saved: std.json.Value) -> Option<std.json.Value> {
+    let v = saved.clone()
+    if !o.is_switch() && saved is .Bool(on) && opt_eq(o.category, "speed") && o.id == "fast-mode" { v = jstr(if on { "fast" } else { "off" }) }
+    if o.is_switch() { return if v.is_bool() { .Some(v) } else { .None } }
+    let text = v.as_str()?
+    if o.choices.any({ c => c.value == text }) { .Some(v) } else { .None }
+}
+
+priv fn is_kind(kind: OptionKind, id: str, category: Option<str>) -> bool {
+    match kind {
+        .Model => opt_eq(category, "model") || id == "model"
+        .Thinking => opt_eq(category, "thought_level") || id.contains("reasoning") || id.contains("thinking") || id.contains("effort")
+    }
+}
+
+pub fn find_option(all: Vec<ConfigOption>, kind: OptionKind) -> Option<ConfigOption> {
+    for o in all { if !o.is_switch() && is_kind(kind, o.id, o.category) { return .Some(o.clone()) } }
+    .None
+}
+
+/// Options in the `model_config` category, in the agent's order. The model and reasoning options
+/// are excluded because `/model` asks for them first.
+pub fn extra_options(all: Vec<ConfigOption>) -> Vec<ConfigOption> {
+    let model = if find_option(all, .Model) is .Some(o) { o.id.clone() } else { "" }
+    let thinking = if find_option(all, .Thinking) is .Some(o) { o.id.clone() } else { "" }
+    [o.clone() for o in all if (opt_eq(o.category, "model_config") || opt_eq(o.category, "speed")) && o.id != model && o.id != thinking]
+}
+
+/// Select values can be in groups. Malformed entries are skipped.
+priv fn add_choices(mut out: Vec<OptionChoice>, list: Vec<std.json.Value>) {
+    for c in list {
+        if c.get_view("options") is .Some(more) && more.is_array() { add_choices(mut out, elems(.Some(more))); continue }
+        let .Some(value) = text_at(c, "value") else { continue }
+        out.push(OptionChoice { label: sanitize(text_at(c, "name") ?? value.clone()), value, description: if text_at(c, "description") is .Some(d) { .Some(sanitize(d)) } else { .None } })
+    }
+}
+
+/// Other types and incomplete options are ignored.
+pub fn parse_options(list: Vec<std.json.Value>) -> Vec<ConfigOption> {
+    let out: Vec<ConfigOption> = []
+    for v in list {
+        let id = text_at(v, "id") ?? (text_at(v, "configId") ?? "")
+        let category = text_at(v, "category")
+        let .Some(current) = v.get_view("currentValue") else { continue }
+        if id.is_empty() { continue }
+        let choices: Vec<OptionChoice> = []
+        if str_is(v, "type", "select") && current.is_str() {
+            add_choices(mut choices, elems(v.get_view("options")))
+            if choices.len() == 0 { continue }
+            // Model names are shown in lowercase everywhere.
+            if is_kind(.Model, id, category) { for c in mut choices { c.label = c.label.lower() } }
+        } else if !(str_is(v, "type", "boolean") && current.is_bool()) { continue }
+        out.push(ConfigOption { name: text_at(v, "name") ?? id.clone(), id, category, value: current.to_owned(), choices })
+    }
+    out
+}
+
+test "options parse, group and keep only what the agent offers" {
+    let v = std.json.Value.parse(r#"[{"id":"model","name":"Model","type":"select","currentValue":"deep","options":[{"group":"g","options":[{"value":"fast","name":"Fast"},{"value":"deep","name":"Deep","description":"More"},{"name":"x"}]}]},{"id":"fast-mode","name":"Fast mode","type":"boolean","category":"model_config","currentValue":true},{"id":"budget","type":"number","currentValue":3},{"id":"broken","type":"boolean","currentValue":"yes"},{"configId":"fast-mode","type":"select","category":"speed","currentValue":"off","options":[{"value":"off"},{"value":"ultrafast"}]}]"#)?
+    let all = parse_options(elems(.Some(v)))
+    assert all.len() == 3
+    assert all[0].choices.len() == 2 && all[0].current_label() == "deep" && all[0].cursor() == 1
+    assert all[1].current_label() == "on" && all[1].saved_value(jstr("true")).is_none()
+    assert all[2].saved_value(jbool(false)) == .Some(jstr("off")) && all[2].saved_value(jbool(true)).is_none()
+}

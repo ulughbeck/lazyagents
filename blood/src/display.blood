@@ -1,0 +1,513 @@
+/// What chat prints: agent output, tools, notices and history.
+namespace lazyagents
+
+/// One tool call, from the updates so far.
+struct ToolView {
+    id: str
+    title: str
+    kind: Option<str> = .None
+    status: Option<ToolStatus> = .None
+    input: Option<std.json.Value> = .None
+    output: Option<std.json.Value> = .None
+    started: u64
+    completed: bool = false
+    shown: bool = false
+}
+
+pub struct Display {
+    replay: bool
+    reasoning_open: bool
+    reasoning: Option<StreamBuffer>
+    assistant: Option<StreamBuffer>
+    /// Assistant text is on screen, so no spinner may interrupt it.
+    started: bool
+    waiting_since: u64
+    tools: Vec<ToolView>
+    /// A long line in a fenced code block can be printed in pieces.
+    partial: bool
+}
+
+pub fn Display.new(replay: bool) -> Display {
+    Display { replay, reasoning_open: false, reasoning: .None, assistant: .None, started: false, waiting_since: 0, tools: [], partial: false }
+}
+
+/// The editor during a turn.
+pub struct Live {
+    /// The turn owns the keyboard.
+    pub active: bool = false
+    visible: bool = false
+    paused: bool = false
+    size: (u64, u64)
+}
+
+pub fn Live.new() -> Live { Live { size: (80, 24) } }
+
+// ---- plain output ----
+
+pub fn say(term: bool, code: str, raw: str) needs { Sys } {
+    let text = sanitize(raw)
+    if term { out("\u{1b}[${color(code)}m$text\u{1b}[0m") } else { eout(text) }
+}
+
+pub fn display_width() -> u64 needs { std.os.Libc } { std.num.clamp<u64>(term_size().0.saturating_sub(4), 10, 100) }
+
+/// Cuts at `width` cells and tells whether something is missing.
+priv fn shorten(text: str, width: u64) -> (str, bool) {
+    let used: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let d = text.decode_char(at)
+        let n = std.text.char_width(d.c)
+        if used + n > width.saturating_sub(1) { return ("${text[0..at]}…", true) }
+        used += n
+        at += d.len
+    }
+    (text.clone(), false)
+}
+
+/// Cuts without a mark, for a line that must not wrap.
+pub fn fit(text: str, width: u64) -> str {
+    let used: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let d = text.decode_char(at)
+        used += std.text.char_width(d.c)
+        if used > width { break }
+        at += d.len
+    }
+    text[0..at].clone()
+}
+
+pub fn compact(text: str, width: u64) -> str { shorten(squeeze(sanitize(text)), width).0 }
+
+pub fn notice_text(n: Notice) -> (str, str) needs { std.os.Libc } {
+    let (code, mark) = match n.severity { .Warning => ("33", "! "), .Error => ("31", "✗ "), _ => (LIGHT_GRAY.clone(), "") }
+    let text = if n.description is .Some(d) && !blank(d) { "$mark${n.title}: $d" } else { "$mark${n.title}" }
+    (code, compact(text, display_width()))
+}
+
+priv fn compaction_text(c: Compaction) -> str needs { std.os.Libc } {
+    compact(match c {
+        .Completed => "Context compacted"
+        .Cancelled => "Context compaction cancelled"
+        .Failed(error) => if error is .Some(e) { "Context compaction failed: $e" } else { "Context compaction failed" }
+    }, display_width())
+}
+
+priv fn print_preview(term: bool, raw: str) needs { Sys } {
+    if blank(raw) { return }
+    let lines = text_lines(sanitize(raw).replace("\t", "    "))
+    let cut_off = lines.len() > 5
+    for i in 0..std.num.min<u64>(lines.len(), 5) {
+        let (l, short) = shorten(lines[i], display_width())
+        if short { cut_off = true }
+        say(term, LIGHT_GRAY, "  $l\n")
+    }
+    if cut_off { say(term, DARK_GRAY, "  ...\n") }
+}
+
+/// Readable text of a tool's input or output.
+pub fn value_view(v: std.json.Value) -> str {
+    match v {
+        .Null => ""
+        .Str(t) => t.clone()
+        .List { .. } => {
+            let parts = [value_view(x) for x in elems(.Some(v))]
+            parts.retain({ p => !p.is_empty() })
+            std.text.join(parts, "\n")
+        }
+        .Object { .. } => {
+            for key in ["formatted_output", "stdout", "stderr", "text", "content"] {
+                if v.get_view(key).is_none() { continue }
+                let parts: Vec<str> = []
+                let keys: Vec<str> = if key == "stdout" || key == "stderr" { ["stdout", "stderr"] } else { [key.clone()] }
+                for k in keys { if v.get_view(k) is .Some(x) { parts.push(value_view(x)) } }
+                parts.retain({ p => !p.is_empty() })
+                let text = std.text.join(parts, "\n")
+                if v.get_view("exit_code") is .Some(c) && c.as_i64() != .Some(0) {
+                    if !text.is_empty() { text.push("\n") }
+                    text.push("exit code: ${c.encode()}")
+                }
+                return text
+            }
+            std.text.join(["${m.0}: ${value_view(m.1)}" for m in members(v)], "\n")
+        }
+        _ => v.encode()
+    }
+}
+
+priv fn tool_title(title: str, kind: Option<str>, input: Option<std.json.Value>) -> str {
+    let command: Option<str> = .None
+    if input is .Some(i) { command = text_at(i, "command"); if i.get_view("command").is_none() { command = text_at(i, "cmd") } }
+    let k = kind ?? ""
+    let name = if k == "execute" { "bash" } else if one_of(k, ["read", "edit", "delete", "search", "fetch"]) { k } else if command.is_some() && has_space(title) { "bash" } else { title.lower() }
+    let argument = command.clone()
+    if argument.is_none() && input is .Some(i) {
+        for key in ["path", "file_path", "pattern", "query", "url"] { if argument.is_none() { argument = text_at(i, key) } }
+    }
+    if argument.is_none() && name != title.lower() { argument = .Some(title.clone()) }
+    if argument is .Some(x) { "$name: $x" } else { "$name:" }
+}
+
+priv fn print_tool(term: bool, title: str, status: Option<ToolStatus>, output: Option<std.json.Value>) needs { Sys } {
+    let (mark, code) = match status {
+        .Some(.Failed) => ("✗ ", "31"), .Some(.Cancelled) => ("⊘ ", LIGHT_GRAY.clone()), .Some(.Completed) => ("✓ ", "32"), _ => ("○ ", LIGHT_GRAY.clone()),
+    }
+    say(term, code, mark)
+    let text = compact(title, display_width())
+    if term {
+        let linked = if cut(text, ": ") is .Some(p) { "${p.0}: ${term_link(p.1, p.1)}" } else { auto_links(text) }
+        out("\u{1b}[${color(LIGHT_GRAY)}m$linked\n\u{1b}[0m")
+    } else { say(false, LIGHT_GRAY, "$text\n") }
+    if output is .Some(o) { print_preview(term, value_view(o)) }
+}
+
+/// What the user needs to judge a permission request.
+priv fn permission_details(call: Option<std.json.Value>) -> str {
+    let .Some(c) = call else { return "" }
+    let out: Vec<str> = []
+    for p in [("rawInput", "Input"), ("locations", "Files"), ("content", "Change")] {
+        if some_value(c, p.0) is .Some(v) { out.push("${p.1}:\n${value_view(v)}") }
+    }
+    std.text.join(out, "\n")
+}
+
+// ---- receiving events ----
+
+/// Sends an event to whoever listens in the current mode.
+pub fn App.event(mut a: App, e: StreamEvent) needs { Sys } fails { Error } {
+    if e is .Assistant(t) { a.updates.answer.push(t) }
+    match a.mode {
+        .Turn => {
+            if a.log is .Some(l) { l.stream(e)? }
+            a.show_event(e)?
+        }
+        // Other events belong to a turn.
+        .Idle => if e is .Compacted(c) {
+            a.show_line(LIGHT_GRAY, compaction_text(c))
+            if a.log is .Some(l) { l.stream(e)? }
+        }
+        .Silent | .Collect => {}
+    }
+}
+
+pub fn App.notice(mut a: App, n: Notice) needs { Sys } fails { Error } {
+    match a.mode {
+        .Turn => {
+            a.hide_editor()
+            let (code, text) = notice_text(n)
+            a.end_output()
+            say(a.term, code, "$text\n")
+            a.start_waiting()
+            a.redraw_editor()
+        }
+        .Idle => { let (code, text) = notice_text(n); a.show_line(code, text) }
+        .Collect => a.notices.push(n.clone())
+        .Silent => {}
+    }
+}
+
+/// Prints a line above the idle editor.
+pub fn App.show_line(mut a: App, code: str, text: str) needs { Sys } {
+    if a.live.visible { a.board.print_above("\u{1b}[${color(code)}m$text\u{1b}[0m\r\n", a.editor, a.live.size) } else { say(a.term, code, "$text\n") }
+}
+
+/// Ends unfinished text before something else prints.
+pub fn App.end_output(mut a: App) needs { Sys } {
+    a.spin_stop()
+    a.flush_reasoning()
+    a.flush_assistant()
+}
+
+pub fn App.show_event(mut a: App, e: StreamEvent) needs { Sys } fails { Error } {
+    let term = a.term
+    match e {
+        // Buffered Markdown can generate many updates with no visible output. Leave the active
+        // editor in place until there's something to print.
+        .Assistant(text) => {
+            let ready = if term {
+                let b = a.display.assistant.clone() ?? StreamBuffer {}
+                let r = b.push(text, true)
+                a.display.assistant = .Some(b)
+                r
+            } else { sanitize(text) }
+            if ready.is_empty() && a.display.reasoning.is_none() { a.start_waiting(); return }
+            a.hide_editor()
+            a.flush_reasoning()
+            if ready.is_empty() { a.start_waiting() }
+            a.print_assistant(ready)
+        }
+        .Reasoning(text) => {
+            let b = a.display.reasoning.clone() ?? StreamBuffer {}
+            let ready = b.push(text, false)
+            a.display.reasoning = .Some(b)
+            if ready.is_empty() && a.display.assistant.is_none() { return }
+            a.hide_editor()
+            a.flush_assistant()
+            a.print_reasoning(ready)
+        }
+        .Tool(t) => { a.hide_editor(); a.end_output(); a.show_tool(t); a.start_waiting() }
+        .Permission(r) => {
+            a.hide_editor()
+            a.end_output()
+            say(term, "33", "? ${compact(r.title, display_width())}\n")
+            print_preview(term, permission_details(r.tool_call))
+        }
+        .Decision { title, allowed } => {
+            a.hide_editor()
+            a.end_output()
+            say(term, if allowed { "32" } else { "31" }, if allowed { "✓" } else { "⊘" })
+            say(term, LIGHT_GRAY, " ${compact(title, display_width())}\n")
+            a.start_waiting()
+        }
+        .Form { message, outcome } => {
+            a.hide_editor()
+            a.end_output()
+            let (mark, code, label) = match outcome {
+                .Answered => ("✓", "32", "answered"), .Declined => ("⊘", "31", "declined"), .Cancelled => ("⊘", "31", "cancelled"),
+                .Unsupported => ("⊘", "31", "declined, not supported"),
+            }
+            say(term, code, mark)
+            say(term, LIGHT_GRAY, " ${compact(message, display_width().saturating_sub(label.len() + 4))} · $label\n")
+            a.start_waiting()
+        }
+        .Compacted(c) => { a.hide_editor(); a.end_output(); say(term, LIGHT_GRAY, "${compaction_text(c)}\n"); a.start_waiting() }
+        .SystemError(_) => return
+    }
+    a.redraw_editor()
+}
+
+pub fn App.show_tool(mut a: App, t: ToolEvent) needs { Sys } {
+    let at = a.display.tools.find_index({ x => x.id == t.call_id })
+    let first = at.is_none()
+    if first { a.display.tools.push(ToolView { id: t.call_id.clone(), title: t.title.clone(), started: now() }) }
+    let i = at ?? (a.display.tools.len() - 1)
+    let v = a.display.tools[i].clone()
+    // Incremental tool updates can omit the original title.
+    if !first && t.title != "Tool call" { v.title = t.title.clone() }
+    if t.status == .Some(.InProgress) && v.status != t.status { v.started = now() }
+    if t.status.is_some() { v.status = t.status }
+    if t.kind.is_some() { v.kind = t.kind.clone() }
+    if t.input is .Some(x) { v.input = .Some(if v.input is .Some(old) { json_merge(old, x) } else { x.clone() }) }
+    if t.output is .Some(x) { v.output = .Some(if v.output is .Some(old) { json_merge(old, x) } else { x.clone() }) }
+    let title = tool_title(v.title, v.kind, v.input)
+    if first && !a.term && !a.display.replay { print_tool(false, title, .None, .None) }
+    let text = if v.output is .Some(o) { value_view(o) } else { "" }
+    if ToolStatus.is_done(v.status) && !v.completed {
+        print_tool(a.term, title, v.status, v.output)
+        v.shown = !blank(text)
+        v.completed = true
+        a.display.waiting_since = now()
+    } else if v.completed && !v.shown {
+        print_preview(a.term, text)
+        v.shown = !blank(text)
+    }
+    a.display.tools[i] = move v
+}
+
+pub fn App.start_waiting(mut a: App) needs { Sys } {
+    if !a.term || a.display.replay || a.display.started || a.spinner.is_some() || a.editing() || !(a.mode is .Turn) { return }
+    let active = [v.clone() for v in a.display.tools if !ToolStatus.is_done(v.status)]
+    if active.len() == 0 { return a.spin_timed("Thinking", false, a.display.waiting_since) }
+    active.sort_by { x, y => x.id.cmp(y.id) }
+    let since = std.u64.MAX
+    for v in active { since = std.num.min<u64>(since, v.started) }
+    a.spin_timed(compact(std.text.join([tool_title(v.title, v.kind, v.input) for v in active], " · "), display_width()), true, since)
+}
+
+pub fn App.print_reasoning(mut a: App, raw: str) needs { Sys } {
+    let text = md_render(raw, false)
+    if !a.display.reasoning_open { text = text.trim_start() }
+    if text.is_empty() { return }
+    a.spin_stop()
+    if !a.display.reasoning_open { say(a.term, DARK_GRAY, "◇ ") }
+    say(a.term, DARK_GRAY, text)
+    a.display.reasoning_open = !ends_line(text)
+}
+
+pub fn App.flush_reasoning(mut a: App) needs { Sys } {
+    if std.mem.replace(mut a.display.reasoning, .None) is .Some(b) {
+        let rest = b.clone()
+        a.print_reasoning(rest.finish(false))
+    }
+    if a.display.reasoning_open { say(a.term, DARK_GRAY, "\n"); a.display.reasoning_open = false }
+}
+
+pub fn App.flush_assistant(mut a: App) needs { Sys } {
+    if std.mem.replace(mut a.display.assistant, .None) is .Some(b) {
+        let rest = b.clone()
+        a.print_assistant(rest.finish(a.term))
+    }
+    a.display.started = false
+}
+
+pub fn App.print_assistant(mut a: App, text: str) needs { Sys } {
+    if text.is_empty() { return }
+    a.spin_stop()
+    a.display.started = true
+    a.display.partial = !ends_line(text)
+    a.display.waiting_since = now()
+    if a.display.replay && !a.term { eout(text) } else { out(text) }
+}
+
+pub fn App.show_live_image(mut a: App, data: str) needs { Sys } fails { Error } {
+    if !(a.mode is .Turn) { return }
+    a.hide_editor()
+    a.end_output()
+    show_encoded(data)
+    a.redraw_editor()
+}
+
+// ---- the editor during a turn ----
+
+pub fn App.editing(a: App) -> bool { a.live.active && !a.editor.text.is_empty() }
+
+pub fn App.fit_editor(mut a: App, force: bool) needs { Sys } {
+    let size = term_size()
+    if a.live.visible && (force || size != a.live.size) { a.board.resized() }
+    a.live.size = size
+}
+
+pub fn App.hide_editor(mut a: App) needs { Sys } {
+    if !a.live.active || !a.live.visible { return }
+    a.fit_editor(false)
+    a.board.finish("", a.live.size, false)
+    a.live.visible = false
+}
+
+pub fn App.redraw_editor(mut a: App) needs { Sys } {
+    if !a.live.active { return }
+    if !a.editing() { return a.hide_editor() }
+    a.spin_stop()
+    if a.live.paused { return }
+    if a.display.partial { out("\n"); a.display.partial = false }
+    a.fit_editor(false)
+    a.board.draw(a.editor, a.live.size)
+    a.live.visible = true
+}
+
+/// Gives the terminal to a prompt.
+pub fn App.pause_turn(mut a: App) needs { Sys } fails { Error } {
+    if !a.live.active { return }
+    a.hide_editor()
+    a.live.paused = true
+    eout("\u{1b}[?2004l")
+    a.tty.enhance(false)
+    a.tty.cook()
+}
+
+pub fn App.resume_turn(mut a: App) needs { Sys } fails { Error } {
+    if !a.live.active { return }
+    a.tty.raw(true)?
+    a.tty.enhance(true)
+    eout("\u{1b}[?2004h")
+    a.live.paused = false
+    a.redraw_editor()
+}
+
+// ---- asking for permission ----
+
+priv fn permission_rank(kind: str) -> u64 { match kind { "reject_once" => 0, "reject_always" => 1, "allow_once" => 2, "allow_always" => 3, _ => 4 } }
+
+/// Asks the user, or gives `.None` when nobody can answer.
+pub fn App.ask_permission(mut a: App, r: PermissionRequest) -> Option<str> needs { Sys } fails { Error } {
+    if !(a.mode is .Turn) { return .None }
+    if a.log is .Some(l) { l.stream(.Permission(r.clone()))? }
+    a.pause_turn()?
+    a.end_output()
+    let details = permission_details(r.tool_call)
+    if !a.term { say(false, "33", "? ${compact(r.title, display_width())}\n") }
+    print_preview(a.term, details)
+    if !a.term { return .None }
+    a.set_status(.Permission)
+    let picked: Result<Option<str>, Error> = try a.permission_menu(r, details)
+    a.set_status(.Working)
+    a.resume_turn()?
+    match picked {
+        .Ok(x) => x.clone()
+        .Err(e) => fail e.clone()
+    }
+}
+
+pub fn App.permission_menu(mut a: App, r: PermissionRequest, details: str) -> Option<str> needs { Sys } fails { Error } {
+    let title = compact(r.title, display_width()).lower()
+    let ordered = r.options.clone()
+    ordered.sort_by { x, y => permission_rank(x.kind).cmp(permission_rank(y.kind)) }
+    let labels: Vec<str> = ["cancel"]
+    for o in ordered { let l = o.label.lower(); labels.push(compact(before(l, " $title") ?? l, display_width())) }
+    if !details.is_empty() { labels.push("read details") }
+    loop {
+        let picked: Result<Vec<u64>, Error> = try a.pick(Ask { message: "permission ($title):", choices: choices_of(labels), echo: .Some(">") })
+        match picked {
+            .Err(e) => if e.kind is .Cancelled { return .None } else { fail e.clone() }
+            .Ok(p) => {
+                if p[0] == 0 { return .None }
+                if p[0] <= ordered.len() { return .Some(ordered[p[0] - 1].id.clone()) }
+                a.show_details(details)?
+            }
+        }
+        continue
+    }
+}
+
+pub fn App.show_details(mut a: App, text: str) needs { Sys } fails { Error } {
+    let lines: Vec<str> = []
+    for l in text_lines(sanitize(text).replace("\t", "    ")) {
+        let rest = l.clone()
+        while cells_of(rest) > display_width() { let head = fit(rest, display_width()); lines.push(head.clone()); rest = rest[head.len()..rest.len()].clone() }
+        lines.push(rest)
+    }
+    let height = std.num.clamp<u64>(term_size().1.saturating_sub(5), 1, 18)
+    let at: u64 = 0
+    while at < lines.len() {
+        for i in at..std.num.min<u64>(at + height, lines.len()) { oline("  ${lines[i]}") }
+        at += height
+        let labels: Vec<str> = if at < lines.len() { ["Next page", "Back to permission"] } else { ["Back to permission"] }
+        let picked: Result<Vec<u64>, Error> = try a.pick(Ask { message: "Details", choices: choices_of(labels), echo: .Some("?") })
+        match picked {
+            .Err(e) => if e.kind is .Cancelled { return } else { fail e.clone() }
+            .Ok(p) => if labels[p[0]] != "Next page" { return }
+        }
+    }
+}
+
+// ---- history ----
+
+/// Prints a stored conversation.
+pub fn App.show_history(mut a: App, entries: Vec<Entry>) needs { Sys } fails { Error } {
+    a.display = Display.new(true)
+    for e in entries {
+        match e {
+            .Message { role, content } => match role {
+                .User => {
+                    a.end_output()
+                    a.display.tools = []
+                    let text = sanitize(content)
+                    if a.term { out("\u{1b}[${color("0;97")}m| \u{1b}[${color("0;1;97")}m$text\u{1b}[0m\n") } else { eline("| $text") }
+                }
+                .Assistant => { a.show_event(.Assistant(content.clone()))?; a.flush_assistant() }
+                .Other => {}
+            }
+            .Event(ev) => a.show_event(ev)?
+            .TurnEnd => a.end_output()
+            .Segment(name) => { a.end_output(); say(a.term, LIGHT_GRAY, "— ${compact(name, 32)} —\n") }
+            .Failure(message) => { a.end_output(); say(a.term, "31", "✗ $message\n") }
+        }
+    }
+    a.end_output()
+}
+
+/// The last answer in a stored conversation, for copying.
+pub fn last_answer(entries: Vec<Entry>) -> str {
+    let last = ""
+    let fresh = true
+    for e in entries {
+        match e {
+            .Message { role: .Assistant, content } => { last = content.clone(); fresh = false }
+            .Event(.Assistant(t)) => { if fresh { last = ""; fresh = false }; last.push(t) }
+            .TurnEnd => fresh = true
+            _ => {}
+        }
+    }
+    last
+}

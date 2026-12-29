@@ -1,0 +1,706 @@
+/// What each harness needs to run as this agent: a private runtime folder with the owner's
+/// sign-in and provider choices, and none of the owner's rules, tools or history.
+namespace lazyagents
+
+pub fn launch_options(mut l: Launch, root: str, native: str, instruction: str) needs { Sys } fails { Error } {
+    match l.harness {
+        .Codex => codex_options(mut l, root, native, instruction)?
+        .Claude => claude_options(mut l, root, native, instruction)?
+        .OpenCode => opencode_options(mut l, root, instruction)?
+        .Antigravity => antigravity_options(mut l, root, instruction)?
+        .Pi => pi_options(mut l, root, native, instruction)?
+    }
+}
+
+/// Finalizes native settings after the built-in tools are added.
+pub fn prepare_session(mut l: Launch, mut servers: Vec<std.json.Value>, resume: Option<str>) needs { Sys } fails { Error } {
+    if l.harness is .Claude && resume is .Some(id) { claude_transcript_store(mut l.env, id) }
+    if l.harness is .Pi {
+        let .Some(dir) = var_of(l.env, "PI_CODING_AGENT_DIR") else { fail err("missing Pi agent directory") }
+        pi_mcp(dir, servers)?
+        servers = []
+    }
+}
+
+/// JSON with comments and trailing commas, as text that a strict parser reads.
+pub fn strip_jsonc(text: str) -> str {
+    let raw: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(raw.len)
+    let i: u64 = 0
+    if text.starts_with("\u{feff}") { i = 3 }
+    let inside = false
+    while i < raw.len {
+        let b = raw[i]
+        if inside {
+            out.push(b)
+            if b == '\\' && i + 1 < raw.len { out.push(raw[i + 1]); i += 1 } else if b == '"' { inside = false }
+        } else if b == '"' { inside = true; out.push(b) }
+        else if b == '/' && i + 1 < raw.len && raw[i + 1] == '/' { while i < raw.len && raw[i] != '\n' { i += 1 }; continue }
+        else if b == '/' && i + 1 < raw.len && raw[i + 1] == '*' {
+            i += 2
+            while i + 1 < raw.len && !(raw[i] == '*' && raw[i + 1] == '/') { i += 1 }
+            i += 1
+        }
+        else {
+            if b == '}' || b == ']' {
+                let n = out.len()
+                while n > 0 && std.text.is_ascii_space(out[n - 1]) { n -= 1 }
+                if n > 0 && out[n - 1] == ',' { out[n - 1] = ' ' }
+            }
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// An object from a JSONC file, or `.None`.
+priv fn jsonc_object(text: str) -> Option<std.json.Value> {
+    let v = jparse(strip_jsonc(text))?
+    if v.is_object() { .Some(v) } else { .None }
+}
+
+// ---- Codex ----
+
+priv fn codex_options(mut l: Launch, root: str, native: str, instruction: str) needs { Sys } fails { Error } {
+    let runtime = "${paths(root).runtime}/codex"
+    mkdirs("$runtime/home")?
+    link_file(if owner_directory("CODEX_HOME", ".codex") is .Some(d) { .Some(pjoin(d, "auth.json")) } else { .None }, "$runtime/auth.json")?
+    set_var(mut l.env, "CODEX_HOME", runtime)
+    set_var(mut l.env, "HOME", "$runtime/home")
+    set_var(mut l.env, "CODEX_PATH", native)
+    let (provider, wrapper) = codex_provider()
+    for w in wrapper { set_var(mut l.env, w.0, w.1) }
+    // codex-acp passes these to `codex app-server` and to each new thread.
+    if provider.len() > 0 { set_var(mut l.env, "CODEX_CONFIG", provider.encode()) }
+    l.system_prompt = .Some(instruction.clone())
+}
+
+pub fn custom_provider(config: std.json.Value) -> bool { if text_at(config, "model_provider") is .Some(id) { id != "openai" } else { false } }
+
+/// The owner's provider choice and the variables of a shell wrapper. codex-acp checks for a login
+/// before prompting, so select a Responses provider: a wrapper then works without a login or
+/// writing a key into auth.json.
+pub fn codex_provider() -> (std.json.Value, Vec<(str, str)>) needs { Sys } {
+    let config = jobj([])
+    if owner_directory("CODEX_HOME", ".codex") is .Some(d) { config = codex_config(read_text(pjoin(d, "config.toml")) ?? "") }
+    let wrapper = provider_env("codex")
+    let exported: Option<str> = .None
+    for n in ["OPENAI_API_KEY", "CODEX_API_KEY"] { if env_full(n).is_some() { exported = .Some(n.clone()) } }
+    codex_apply(mut config, mut wrapper, exported, env_full("OPENAI_BASE_URL"))
+    (config, wrapper)
+}
+
+priv fn codex_apply(mut config: std.json.Value, mut wrapper: Vec<(str, str)>, exported: Option<str>, endpoint: Option<str>) {
+    if custom_provider(config) || config.get_view("openai_base_url").is_some() {
+        if var_of(wrapper, "OPENAI_BASE_URL").is_some() { wrapper.retain({ w => !one_of(w.0, OPENAI) }) }
+        if custom_provider(config) || exported.is_none() { return }
+    }
+    let key = exported.clone()
+    if key.is_none() { for n in ["OPENAI_API_KEY", "CODEX_API_KEY"] { if var_of(wrapper, n).is_some() { key = .Some(n.clone()) } } }
+    let url = text_at(config, "openai_base_url")
+    if url.is_none() { url = endpoint.clone() }
+    if url.is_none() { url = var_of(wrapper, "OPENAI_BASE_URL") }
+    if url.is_none() && key.is_none() { return }
+    let provider = jobj([("name", jstr("Shell")), ("base_url", jstr(url ?? "https://api.openai.com/v1")), ("wire_api", jstr("responses"))])
+    if key is .Some(k) { put(mut provider, "env_key", jstr(k)) }
+    put(mut config, "model_provider", jstr("lazyagents_shell"))
+    let all = some_value(config, "model_providers") ?? jobj([])
+    put(mut all, "lazyagents_shell", move provider)
+    put(mut config, "model_providers", move all)
+}
+
+priv fn toml_json(v: toml.Value) -> std.json.Value {
+    match v {
+        .Str(t) => jstr(t)
+        .Int(n) => std.json.Value.from_i64(n)
+        .Float(x) => std.json.Value.from_f64(x)
+        .Bool(b) => jbool(b)
+        .DateTime { raw, .. } => jstr(raw)
+        .Array(items) => jlist([toml_json(x) for x in items])
+        .Table(entries) => {
+            let f = Fields.new()
+            for e in entries { f.add(e.key, toml_json(e.value)) }
+            Fields.finish(move f)
+        }
+    }
+}
+
+/// The effective provider, the provider definitions, and the OpenAI base URL. A key in the active
+/// profile replaces the top-level key.
+priv fn codex_config(text: str) -> std.json.Value {
+    let out = jobj([])
+    let parsed: Result<toml.Value, toml.Error> = try toml.parse(text)
+    let .Ok(t) = parsed else { return out }
+    let config = toml_json(t)
+    let profile = text_at(config, "profile") ?? ""
+    for key in ["model_provider", "openai_base_url"] {
+        if dig(config, ["profiles", profile.clone(), key.clone()]) is .Some(v) { put(mut out, key, v.to_owned()) } else if config.get_view(key) is .Some(v) { put(mut out, key, v.to_owned()) }
+    }
+    if config.get_view("model_providers") is .Some(p) && p.is_object() { put(mut out, "model_providers", p.to_owned()) }
+    out
+}
+
+// ---- Claude Code ----
+
+/// Provider routing from the owner's `settings.json`. User settings are not loaded, so nothing
+/// else from that file reaches the agent.
+pub struct ClaudeProvider {
+    env: Vec<(str, str)> = []
+    key_helper: Option<str> = .None
+}
+
+pub fn ClaudeProvider.has_credentials(p: ClaudeProvider) -> bool { p.key_helper.is_some() || p.env.any({ e => one_of(e.0, CLAUDE_CREDENTIALS) }) }
+
+const PLATFORMS: [str; 6] = ["BEDROCK", "VERTEX", "FOUNDRY", "MANTLE", "ANTHROPIC_AWS", "ANTHROPIC_GOOGLE_CLOUD"]
+
+/// Endpoint, credential, platform, region, and model name variables.
+priv fn is_claude_provider(name: str) -> bool {
+    let platform = after(name, "CLAUDE_CODE_USE_") ?? ""
+    if platform.is_empty() && after(name, "CLAUDE_CODE_SKIP_") is .Some(rest) { platform = before(rest, "_AUTH") ?? "" }
+    name.starts_with("ANTHROPIC_") || name.starts_with("AWS_") || name.starts_with("VERTEX_REGION_") || one_of(platform, PLATFORMS)
+        || one_of(name, ["CLOUD_ML_REGION", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_API_KEY_HELPER_TTL_MS"])
+}
+
+pub fn claude_provider() -> ClaudeProvider needs { Sys } {
+    let p = ClaudeProvider {}
+    let settings: std.json.Value = .Null
+    if owner_directory("CLAUDE_CONFIG_DIR", ".claude") is .Some(d) { settings = jparse(read_text(pjoin(d, "settings.json")) ?? "") ?? .Null }
+    if settings.get_view("env") is .Some(vars) {
+        for m in members(vars) {
+            if !is_claude_provider(m.0) { continue }
+            if m.1 is .Str(s) { p.env.push((m.0.clone(), s.clone())) } else if m.1.is_number() || m.1.is_bool() { p.env.push((m.0.clone(), m.1.encode())) }
+        }
+    }
+    if text_at(settings, "apiKeyHelper") is .Some(h) && !blank(h) { p.key_helper = .Some(h) }
+    let wrapper = provider_env("claude")
+    if p.has_credentials() || var_of(p.env, "ANTHROPIC_BASE_URL").is_some() || any_variable_set(CLAUDE_CREDENTIALS) { wrapper.retain({ w => !is_claude_provider(w.0) }) }
+    for w in wrapper { set_var(mut p.env, w.0, w.1) }
+    p
+}
+
+priv fn claude_options(mut l: Launch, root: str, native: str, instruction: str) needs { Sys } fails { Error } {
+    let skills = local_skills(paths(root).skills)?
+    let p = claude_provider()
+    // API credentials do not need the owner's keychain namespace. Keep transcripts and the CLI's
+    // own state in this agent's runtime. Native sign-in uses Claude's project-scoped store and
+    // its original keychain.
+    if p.has_credentials() || any_variable_set(CLAUDE_CREDENTIALS) {
+        let dir = "${paths(root).runtime}/claude"
+        mkdirs(dir)?
+        set_var(mut p.env, "CLAUDE_CONFIG_DIR", dir)
+    }
+    // Without this override the adapter launches the SDK's bundled Claude.
+    if env_full("CLAUDE_CODE_EXECUTABLE").is_none() { set_var(mut p.env, "CLAUDE_CODE_EXECUTABLE", native) }
+    let options = jobj([
+        ("settingSources", jlist([jstr("project")])), ("skills", jstrs(skills)),
+        ("env", jobj([("CLAUDE_CODE_DISABLE_AUTO_MEMORY", jstr("1")), ("CLAUDE_CODE_DISABLE_BUNDLED_SKILLS", jstr("1"))])),
+    ])
+    if p.key_helper is .Some(h) { put(mut options, "settings", jobj([("apiKeyHelper", jstr(h))])) }
+    l.system_prompt = .Some(instruction.clone())
+    // The process environment has the lowest precedence, so the agent's own
+    // `.claude/settings.json` can still replace these values.
+    l.env = p.env.clone()
+    l.meta = .Some(jobj([("claudeCode", jobj([("options", move options)]))]))
+}
+
+/// Earlier versions stored Claude transcripts in the owner's cwd-scoped projects directory.
+/// Resume in the original store without copying history.
+priv fn claude_transcript_store(mut vars: Vec<(str, str)>, id: str) needs { Sys } {
+    let .Some(dir) = var_of(vars, "CLAUDE_CONFIG_DIR") else { return }
+    let private = false
+    if (try std.Uuid.parse(id)).is_ok() {
+        for e in list_dir("$dir/projects") ?? [] { if is_file("$dir/projects/${e.name}/$id.jsonl") { private = true } }
+    }
+    if !private { vars.retain({ v => v.0 != "CLAUDE_CONFIG_DIR" }) }
+}
+
+// ---- OpenCode ----
+
+priv fn opencode_options(mut l: Launch, root: str, instruction: str) needs { Sys } fails { Error } {
+    let p = paths(root)
+    let r = "${p.runtime}/opencode"
+    for d in ["config", "home", "data/opencode", "state"] { mkdirs("$r/$d")? }
+    link_file(if owner_directory("XDG_DATA_HOME", ".local/share") is .Some(d) { .Some(pjoin(d, "opencode/auth.json")) } else { .None }, "$r/data/opencode/auth.json")?
+    let vars = provider_env("opencode")
+    let allow = Fields.new()
+    allow.add("*", jstr("deny"))
+    for s in local_skills(p.skills)? { allow.add(s, jstr("allow")) }
+    let permission = jobj([("*", jstr("ask"))])
+    for k in ["read", "glob", "grep", "list", "lsp"] { put(mut permission, k, jstr("allow")) }
+    put(mut permission, "skill", Fields.finish(move allow))
+    let config = jobj([
+        ("autoupdate", jbool(false)), ("share", jstr("disabled")), ("plugin", jlist([])),
+        // OpenCode 1 reads this object form, and OpenCode 2 migrates it.
+        ("skills", jobj([("paths", jlist([jstr(p.skills)]))])),
+        ("default_agent", jstr("lazyagents")),
+        ("agent", jobj([("lazyagents", jobj([
+            ("description", jstr("The local lazyagents agent")), ("mode", jstr("primary")), ("prompt", jstr(instruction)), ("permission", move permission),
+        ]))])),
+    ])
+    for m in members(opencode_provider(root, mut vars)?) { put(mut config, m.0, m.1.clone()) }
+    l.args = ["acp"]
+    l.env = move vars
+    // The provider settings have already been imported. Loading the original paths again would
+    // also enable owner rules and plugins.
+    l.remove_env = ["OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"]
+    set_var(mut l.env, "XDG_CONFIG_HOME", "$r/config")
+    set_var(mut l.env, "XDG_DATA_HOME", "$r/data")
+    set_var(mut l.env, "XDG_STATE_HOME", "$r/state")
+    // OpenCode 2 also discovers `~/.agents` and `~/.claude` from the home directory, with no
+    // switch for `~/.agents`. A private home keeps the owner's global skills and rules out.
+    set_var(mut l.env, "HOME", "$r/home")
+    // Project config would also load opencode.json, .opencode, .claude and .agents from every
+    // parent folder. The generated config adds the agent's own skills.
+    set_var(mut l.env, "OPENCODE_DISABLE_PROJECT_CONFIG", "1")
+    set_var(mut l.env, "OPENCODE_DISABLE_CLAUDE_CODE", "1")
+    set_var(mut l.env, "OPENCODE_CONFIG_CONTENT", config.encode())
+}
+
+/// Takes a setting from the wrapper first and the environment second.
+priv fn take_source(mut vars: Vec<(str, str)>, name: str) -> Option<str> needs { std.sys.Env } {
+    let v = var_of(vars, name)
+    vars.retain({ x => x.0 != name })
+    if v.is_some() { v } else { env(name) }
+}
+
+/// The owner's model routing, from the files in the order OpenCode loads them. A later one wins.
+priv fn opencode_provider(root: str, mut vars: Vec<(str, str)>) -> std.json.Value needs { Sys } fails { Error } {
+    let out = jobj([])
+    let dir = take_source(mut vars, "OPENCODE_CONFIG_DIR")
+    if dir is .Some(d) && !d.is_empty() { dir = .Some(pjoin(root, d)) } else {
+        dir = if owner_directory("XDG_CONFIG_HOME", ".config") is .Some(c) { .Some(pjoin(c, "opencode")) } else { .None }
+    }
+    if dir is .Some(d) {
+        for name in ["opencode.json", "opencode.jsonc"] {
+            let p = pjoin(d, name)
+            if !exists(p) { continue }
+            opencode_merge(mut out, d, read_text(p)?) catch { e => fail e.context("invalid OpenCode config in $p") }
+        }
+    }
+    if take_source(mut vars, "OPENCODE_CONFIG") is .Some(f) && !f.is_empty() {
+        let p = pjoin(root, f)
+        opencode_merge(mut out, pparent(p), read_text(p)?) catch { e => fail e.context("invalid OpenCode config in $p") }
+    }
+    if take_source(mut vars, "OPENCODE_CONFIG_CONTENT") is .Some(text) {
+        opencode_merge(mut out, root, text) catch { e => fail e.context("invalid OPENCODE_CONFIG_CONTENT") }
+    }
+    out
+}
+
+/// Imports model routing without carrying over the owner's tools or instructions.
+priv fn opencode_merge(mut out: std.json.Value, dir: str, text: str) needs { Sys } fails { Error } {
+    if blank(strip_jsonc(text)) { return }
+    let .Some(doc) = jsonc_object(text) else { fail err("expected a JSON or JSONC object") }
+    for m in members(doc) {
+        let v = m.1.clone()
+        let keep = match m.0 {
+            "provider" | "providers" => v.is_object()
+            "model" | "small_model" => v.is_str() || v.is_object()
+            "enabled_providers" | "disabled_providers" => v.is_array()
+            "policies" => {
+                let list = [p.clone() for p in elems(.Some(v)) if str_is(p, "action", "provider.use")]
+                let any = list.len() > 0
+                v = jlist(move list)
+                any
+            }
+            _ => false
+        }
+        if !keep { continue }
+        v = absolute_files(v, dir)
+        if some_value(out, m.0) is .Some(old) {
+            // OpenCode adds the denials of every file and keeps the last allow list.
+            if old.is_object() && v.is_object() { v = json_merge(old, v) }
+            else if old.is_array() && v.is_array() && m.0 != "enabled_providers" {
+                let all = elems(.Some(old))
+                for x in elems(.Some(v)) { all.push(x.clone()) }
+                v = jlist(move all)
+            }
+        }
+        put(mut out, m.0, move v)
+    }
+}
+
+/// `next` over `old`, object by object.
+pub fn json_merge(old: std.json.Value, next: std.json.Value) -> std.json.Value {
+    if !old.is_object() || !next.is_object() { return next.clone() }
+    let out = old.clone()
+    for m in members(next) {
+        let v = if out.get_view(m.0) is .Some(was) { json_merge(was, m.1) } else { m.1.clone() }
+        put(mut out, m.0, move v)
+    }
+    out
+}
+
+/// OpenCode resolves a relative `{file:path}` from the directory of the file that contains it.
+/// Generated config has no such directory.
+priv fn absolute_files(v: std.json.Value, dir: str) -> std.json.Value needs { std.sys.Env } {
+    match v {
+        .Str(t) => {
+            if !t.contains("{file:") { return v.clone() }
+            let out = ""
+            let rest = t.clone()
+            while cut(rest, "{file:") is .Some(p) {
+                out.push(p.0)
+                out.push("{file:")
+                rest = p.1.clone()
+                let .Some(q) = cut(rest, "}") else { break }
+                if after(q.0, "~/") is .Some(r) { out.push(pjoin(env("HOME") ?? "~", r)) } else { out.push(pjoin(dir, q.0)) }
+                rest = "}${q.1}"
+            }
+            out.push(rest)
+            jstr(out)
+        }
+        .List { .. } => jlist([absolute_files(x, dir) for x in elems(.Some(v))])
+        .Object { .. } => {
+            let f = Fields.new()
+            for m in members(v) { f.add(m.0, absolute_files(m.1, dir)) }
+            Fields.finish(move f)
+        }
+        _ => v.clone()
+    }
+}
+
+// ---- Antigravity ----
+
+const AUTH_STATE: str = "antigravity-cli/cache/acp-auth-state.json"
+const AGY_SETTINGS: str = "antigravity-cli/settings.json"
+
+priv fn gemini_dir(root: str) -> str { "${paths(root).runtime}/antigravity/gemini" }
+
+/// `--gemini-dir` moves every Antigravity file, including global rules, skills and plugins, into
+/// the agent runtime. The agent's own skills load from `.agents/skills` in the working directory.
+priv fn antigravity_options(mut l: Launch, root: str, instruction: str) needs { Sys } fails { Error } {
+    let gemini = gemini_dir(root)
+    mkdirs(pparent(pjoin(gemini, AUTH_STATE)))?
+    let owner: Option<str> = if env_full("HOME") is .Some(h) { .Some(pjoin(h, ".gemini")) } else { .None }
+    link_file(if owner is .Some(o) { .Some(pjoin(o, AUTH_STATE)) } else { .None }, pjoin(gemini, AUTH_STATE))?
+    // Copy the owner's provider choices and keep what the agent saved there itself. Rules,
+    // skills, plugins, MCP servers, hooks and permissions stay with the owner.
+    let theirs = if owner is .Some(o) { jsonc_object(read_text(pjoin(o, AGY_SETTINGS)) ?? "") ?? jobj([]) } else { jobj([]) }
+    let private = pjoin(gemini, AGY_SETTINGS)
+    let current = read_text(private) ?? ""
+    let settings = jsonc_object(current) ?? jobj([])
+    for key in ["modelProvider", "customModels"] { if some_value(theirs, key) is .Some(v) { put(mut settings, key, v) } else { drop_key(mut settings, key) } }
+    let text = std.json.encode_pretty(settings)
+    if text != current { replace_file(private, text, 0o644, false)? }
+    l.args = ["acp", "--gemini-dir", gemini]
+    l.env = provider_env("agy")
+    // `agy acp` advertises `_meta.antigravity.systemPrompt.append` instead of the standard
+    // `systemPrompt` session capability.
+    l.meta = .Some(jobj([("antigravity", jobj([("systemPrompt", jobj([("append", jstr(instruction))]))]))]))
+}
+
+/// agy can retry without notifying ACP. Only new system errors of the active session count, never
+/// the global CLI or title logs. Belongs to one prompt.
+pub struct Monitor {
+    /// Empty when the session id cannot name a file.
+    path: str
+    offset: u64
+    warned: bool = false
+}
+
+pub struct ProviderFailure {
+    pub message: str
+    pub permanent: bool
+}
+
+pub fn Harness.monitor(h: Harness, root: str, session: str) -> Option<Monitor> needs { Sys } {
+    if !(h is .Antigravity) { return .None }
+    let raw: [u8] = session
+    let ok = raw.len > 0
+    for b in raw { if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { ok = false } }
+    if !ok { return .Some(Monitor { path: "", offset: 0 }) }
+    let path = "${gemini_dir(root)}/antigravity-cli/brain/$session/.system_generated/logs/transcript.jsonl"
+    .Some(Monitor { offset: if stat_of(path) is .Some(s) { s.len } else { 0 }, path })
+}
+
+pub fn Monitor.read_error(mut m: Monitor) -> Option<ProviderFailure> needs { Sys } {
+    if m.path.is_empty() { return .None }
+    let size = stat_of(m.path)?.len
+    if size < m.offset { m.offset = 0 }
+    if size == m.offset { return .None }
+    let fd = open_raw(m.path, std.os.O_RDONLY, 0) ?? -1
+    if fd < 0 { return .None }
+    defer close_raw(fd)
+    while line_at(fd, m.offset) is .Some(line) {
+        // The last line may still be written.
+        if m.offset + line.len() >= size { return .None }
+        m.offset += line.len() + 1
+        let .Some(v) = (try std.json.Value.parse_bytes(line)).ok() else { continue }
+        if !str_is(v, "source", "SYSTEM") || !str_is(v, "type", "ERROR_MESSAGE") { continue }
+        let .Some(text) = after(text_at(v, "error") ?? "", "API error") else { continue }
+        let .Some(p) = cut(text, ": ") else { continue }
+        let f = provider_failure(p.1)
+        if f.permanent || !m.warned { m.warned = true; return .Some(f) }
+    }
+    .None
+}
+
+priv fn http_code(text: str) -> Option<u64> {
+    let n = (try std.num.parse_u64(text)).ok()?
+    if n >= 400 && n < 600 { .Some(n) } else { .None }
+}
+
+/// agy 1.5.32 can report a terminal failure as a single assistant chunk followed by a successful
+/// end_turn. Only recognize its exact diagnostic.
+pub fn monitor_update_error(u: std.json.Value) -> Option<str> {
+    if !str_is(u, "sessionUpdate", "agent_message_chunk") { return .None }
+    let d = after(dig_str(u, ["content", "text"])?, "\n⚠ agent executor error: generating and executing: ")?
+    let p = cut(after(d, "Error ")?, ", Message: ")?
+    let _ = http_code(p.0)?
+    .Some(provider_failure(d).message)
+}
+
+/// Provider responses can contain URLs, headers and credentials. Report known reasons and status
+/// codes without forwarding arbitrary log text.
+priv fn provider_failure(d: str) -> ProviderFailure {
+    let code: u64 = 0
+    if after(d, "Error ") is .Some(rest) && cut(rest, ",") is .Some(p) { code = http_code(p.0) ?? 0 }
+    let unavailable = d.contains("no saved account serves")
+    let reason = if unavailable { "No saved account serves the selected model. Choose another with /model." }
+        else if code == 503 && d.contains("No capacity available for model") { "No capacity is available for this model. Try again later or choose another with /model." }
+        else if code == 401 || code == 403 { "Check your provider credentials and model access." }
+        else if code == 404 { "Check the provider endpoint and selected model." }
+        else if code == 429 { "The provider rate limit was reached." }
+        else { "The model request failed." }
+    let status = if code > 0 { " (HTTP $code)" } else { "" }
+    ProviderFailure {
+        message: "Antigravity provider error$status. $reason",
+        permanent: unavailable || code == 400 || code == 401 || code == 403 || code == 404 || code == 422,
+    }
+}
+
+// ---- Pi ----
+
+/// Pi only lets an in-process extension stop a tool before execution. pi-acp forwards confirm()
+/// to the permission policy here. Deny on cancellation, disconnect, or any response other than
+/// explicit yes.
+const PI_HOOK: str = r#"import { writeFileSync } from "node:fs";
+
+export default function (pi) {
+  pi.on("tool_call", async (event, ctx) => {
+    try {
+      const title = "Lazyagents tool: " + event.toolName;
+      if (await ctx.ui.confirm(title, JSON.stringify(event.input)) === true) return;
+    } catch {}
+    return { block: true, reason: "Permission denied" };
+  });
+  const ready = process.env.LAZYAGENTS_PI_READY;
+  if (ready) writeFileSync(ready, "", { mode: 0o600 });
+}
+"#
+
+const PI_SETTINGS: [str; 9] = [
+    "defaultProvider", "defaultModel", "defaultThinkingLevel", "modelThinkingLevels", "enabledModels", "transport", "httpProxy",
+    "httpIdleTimeoutMs", "websocketConnectTimeoutMs",
+]
+
+priv fn pi_options(mut l: Launch, root: str, native: str, instruction: str) needs { Sys } fails { Error } {
+    let p = paths(root)
+    let r = "${p.runtime}/pi"
+    let agent = "$r/rpc"
+    for d in ["rpc", "home", "sessions"] { mkdirs("$r/$d")? }
+    let owner = owner_directory("PI_CODING_AGENT_DIR", ".pi/agent")
+    if owner is .Some(o) {
+        let dir = o.clone()
+        if (o == "~" || o.starts_with("~/")) && env("HOME") is .Some(h) { dir = "$h${o[1..o.len()]}" }
+        if !dir.starts_with("/") { dir = pjoin(cwd()?, dir) }
+        owner = .Some(dir)
+    }
+    pi_profile(owner, agent)?
+    if owner is .Some(o) {
+        // Never replace the private catalogue with a missing or partial source file.
+        let text = read_text("$o/models-store.json") ?? ""
+        if (jparse(text) ?? .Null).is_object() { replace_file("$agent/models-store.json", text, 0o644, false)? }
+    }
+    write_file("$agent/APPEND_SYSTEM.md", "${instruction.trim_end()}\n")?
+    l.env = provider_env("pi")
+    set_var(mut l.env, "HOME", "$r/home")
+    set_var(mut l.env, "PI_CODING_AGENT_DIR", agent)
+    set_var(mut l.env, "PI_CODING_AGENT_SESSION_DIR", "$r/sessions")
+    pi_settings(agent, "$r/sessions", p.skills, owner)?
+    set_var(mut l.env, "PI_ACP_PI_COMMAND", native)
+    set_var(mut l.env, "PI_SKIP_VERSION_CHECK", "1")
+    let marker = "$agent/.ready-${uuid7()}"
+    set_var(mut l.env, "LAZYAGENTS_PI_READY", marker)
+    l.marker = .Some(marker)
+}
+
+/// A different PI_CODING_AGENT_DIR must not leave the previous profile's credentials or
+/// extensions active. Files created locally by Pi stay.
+priv fn pi_profile(owner: Option<str>, agent: str) needs { Sys } fails { Error } {
+    for name in ["auth.json", "models.json", "extensions", "npm", "git"] {
+        let link = "$agent/$name"
+        let file = name.ends_with(".json")
+        let target: Option<str> = .None
+        if owner is .Some(o) { let t = pjoin(o, name); if if file { is_file(t) } else { is_dir(t) } { target = .Some(t) } }
+        if file {
+            // A signed-out Pi creates an empty placeholder on its first run.
+            if name == "auth.json" && target.is_some() && !is_symlink(link) && is_file(link) {
+                if (jparse(read_text(link) ?? "") ?? .Null) == jobj([]) { remove_file(link)? }
+            }
+            link_file(target, link)?
+            continue
+        }
+        if is_symlink(link) {
+            if opt_eq(target, std.sys.Fs.read_link(link) ?? "") { continue }
+            remove_file(link)?
+        } else if exists(link) { continue }
+        if target is .Some(t) { symlink(t, link)? }
+    }
+}
+
+priv fn owner_path(owner: str, p: str) -> str needs { std.sys.Env } {
+    if after(p, "~/") is .Some(r) && env("HOME") is .Some(h) { return pjoin(h, r) }
+    pjoin(owner, p)
+}
+
+/// Lets Pi discover the owner's extensions and installed packages, while keeping prompts, skills,
+/// trust decisions, MCP configuration and sessions agent-local.
+priv fn pi_settings(agent: str, sessions: str, skills: str, owner: Option<str>) needs { Sys } fails { Error } {
+    let hook = "$agent/lazyagents-permissions.js"
+    replace_file(hook, PI_HOOK, 0o600, false)?
+    let settings = jobj([("quietStartup", jbool(true)), ("sessionDir", jstr(sessions)), ("skills", jlist([jstr(skills)]))])
+    let extensions: Vec<std.json.Value> = [jstr(hook)]
+    let packages: Option<Vec<std.json.Value>> = .None
+    if owner is .Some(o) {
+        let p = "$o/settings.json"
+        let user = jobj([])
+        if exists(p) {
+            let .Some(v) = jparse(read_text(p)?) else { fail err("invalid Pi settings in $p") }
+            user = v
+        }
+        for key in PI_SETTINGS { if user.get_view(key) is .Some(v) { put(mut settings, key, v.to_owned()) } }
+        for e in elems(user.get_view("extensions")) {
+            let .Some(entry) = e.as_str() else { continue }
+            // Keep Pi's enable/disable patterns relative to the linked extensions directory.
+            let marked = entry.starts_with("!") || entry.starts_with("+") || entry.starts_with("-")
+            let prefix = if marked { entry[0..1].clone() } else { "" }
+            let path = if marked { entry[1..entry.len()].clone() } else { entry.clone() }
+            let own = path.starts_with("builtin:") || path == "extensions" || path.starts_with("extensions/") || (prefix == "!" && !path.contains("/"))
+            extensions.push(jstr(if own { entry } else { "$prefix${owner_path(o, path)}" }))
+        }
+        // A broad user exclusion like !*.js must not suppress the approval hook.
+        extensions.push(jstr("+$hook"))
+        let list: Vec<std.json.Value> = []
+        for e in elems(user.get_view("packages")) {
+            let .Some(source) = (if e.is_str() { e.as_str() } else { text_at(e, "source") }) else { continue }
+            let pkg = jobj([
+                ("source", jstr(if source.contains(":") { source } else { owner_path(o, source) })),
+                ("skills", jlist([])), ("prompts", jlist([])), ("themes", jlist([])),
+            ])
+            for key in ["extensions", "autoload"] { if e.get_view(key) is .Some(v) { put(mut pkg, key, v.to_owned()) } }
+            list.push(move pkg)
+        }
+        packages = .Some(move list)
+    }
+    put(mut settings, "extensions", jlist(move extensions))
+    if packages is .Some(list) { put(mut settings, "packages", jlist(list.clone())) }
+    replace_file("$agent/settings.json", std.json.encode_pretty(settings), 0o600, false)?
+}
+
+/// The registry adapter accepts ACP mcpServers but does not pass them to Pi. Configure only this
+/// agent's enabled servers using Pi's native MCP format.
+priv fn pi_mcp(agent: str, servers: Vec<std.json.Value>) needs { Sys } fails { Error } {
+    let all = Fields.new()
+    let names: Vec<str> = []
+    for s in servers {
+        let name = text_at(s, "name") ?? ""
+        let raw: [u8] = name
+        let ok = raw.len > 0
+        for b in raw { if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { ok = false } }
+        ensure(ok, "Pi MCP server name ${quoted(name)} must use letters, digits, - or _")?
+        let stdio = text_at(s, "command") is .Some(_)
+        let field = if stdio { "env" } else { "headers" }
+        let config = if stdio { jobj([("command", some_value(s, "command") ?? .Null), ("args", some_value(s, "args") ?? .Null)]) } else { jobj([("url", some_value(s, "url") ?? .Null)]) }
+        let pairs = Fields.new()
+        for p in elems(s.get_view(field)) {
+            let .Some(key) = text_at(p, "name") else { fail err("missing MCP field name") }
+            let .Some(value) = text_at(p, "value") else { fail err("missing MCP field value") }
+            // Pi treats !values as commands and expands environment references.
+            ensure(!value.starts_with("!") && !value.contains("$${"), "Pi cannot pass a literal $field value for ${quoted(key)} on MCP server ${quoted(name)}")?
+            pairs.add(key, jstr(value))
+        }
+        put(mut config, field, Fields.finish(move pairs))
+        let folded = name.replace("-", "_")
+        ensure(!names.contains(folded), "duplicate Pi MCP server ${quoted(name)}")?
+        names.push(folded)
+        all.add(name, move config)
+    }
+    replace_file("$agent/mcp.json", std.json.encode_pretty(jobj([("mcpServers", Fields.finish(move all))])), 0o600, false)?
+}
+
+// ---- MCP servers of the agent ----
+
+pub fn load_mcp(p: str) -> Vec<std.json.Value> needs { Sys } fails { Error } {
+    if !exists(p) { return [] }
+    let bad = err("$p is not valid MCP configuration")
+    let .Some(v) = jparse(read_text(p)?) else { fail bad }
+    if !v.is_array() { fail bad }
+    let out: Vec<std.json.Value> = []
+    for s in elems(.Some(v)) {
+        let .Some(name) = text_at(s, "name") else { fail bad }
+        let .Some(transport) = text_at(s, "transport") else { fail bad }
+        if s.get_view("enabled") is .Some(e) && e.as_bool() == .Some(false) { continue }
+        ensure(name != "lazyagents", "MCP server name 'lazyagents' is reserved. Rename that entry in .agents/mcps.json.")?
+        ensure(!blank(name), "an MCP server has an empty name")?
+        if transport == "stdio" {
+            let .Some(command) = text_at(s, "command") else { fail bad }
+            out.push(jobj([("name", jstr(name)), ("command", jstr(command)), ("args", jlist(elems(s.get_view("args")))), ("env", mcp_pairs(s, "env"))]))
+        } else if transport == "http" {
+            let .Some(url) = text_at(s, "url") else { fail bad }
+            ensure(url.starts_with("http://") || url.starts_with("https://"), "MCP server ${quoted(name)} has an invalid HTTP URL")?
+            out.push(jobj([("type", jstr("http")), ("name", jstr(name)), ("url", jstr(url)), ("headers", mcp_pairs(s, "headers"))]))
+        } else { fail bad }
+    }
+    out
+}
+
+priv fn mcp_pairs(s: std.json.Value, key: str) -> std.json.Value {
+    let all = if s.get_view(key) is .Some(o) { members(o) } else { [] }
+    sort_pairs(mut all)
+    jlist([jobj([("name", jstr(m.0)), ("value", m.1.clone())]) for m in all])
+}
+
+/// Adds this agent's own tools. With `approve`, gives the folder of the approval socket.
+pub fn add_builtin(mut servers: Vec<std.json.Value>, root: str, approve: bool) -> Option<str> needs { Sys } fails { Error } {
+    let me = std.sys.Process.self_path() catch { e => fail io_err(e, "could not find lazyagents") }
+    let args: Vec<str> = ["mcp", "--agent", resolve(root)?]
+    let dir: Option<str> = .None
+    if approve {
+        // Unix socket paths are limited to 104 bytes on macOS.
+        let d = "/tmp/.la-${uuid7()}"
+        try { std.sys.Fs.create_dir_mode(d, 0o700)? } catch { e => fail io_err(e, "could not create the approval folder") }
+        args.push("--approval")
+        args.push("$d/ask")
+        dir = .Some(d)
+    }
+    servers.push(jobj([("name", jstr("lazyagents")), ("command", jstr(me)), ("args", jstrs(args)), ("env", jlist([]))]))
+    dir
+}
+
+test "JSONC, merging and file references" {
+    provide { Sys } {
+        let v = jsonc_object("\u{feff}{ // c\n \"a\": \"x//y\", /* b */ \"b\": [1, 2,],\n}")
+        assert v is .Some(x) && x.encode() == "{\"a\":\"x//y\",\"b\":[1,2]}"
+        let out = jobj([])
+        opencode_merge(mut out, "/o", "{\"model\":\"m\",\"plugin\":[1],\"provider\":{\"p\":{\"k\":\"{file:k.txt}!\"}},\"disabled_providers\":[\"a\"]}")?
+        opencode_merge(mut out, "/o", "{\"provider\":{\"p\":{\"z\":1}},\"disabled_providers\":[\"b\"]}")?
+        assert out.encode() == "{\"model\":\"m\",\"provider\":{\"p\":{\"k\":\"{file:/o/k.txt}!\",\"z\":1}},\"disabled_providers\":[\"a\",\"b\"]}"
+    }
+}
+
+test "Codex keeps a custom provider and routes a wrapper" {
+    let c = codex_config("model_provider = \"x\"\nprofile = \"p\"\n[profiles.p]\nmodel_provider = \"y\"\n[model_providers.y]\nname = \"Y\"\n")
+    assert text_at(c, "model_provider") == .Some("y")
+    let config = jobj([])
+    let vars: Vec<(str, str)> = [("OPENAI_BASE_URL", "http://l"), ("OPENAI_API_KEY", "k")]
+    codex_apply(mut config, mut vars, .None, .None)
+    assert dig_str(config, ["model_providers", "lazyagents_shell", "env_key"]) == .Some("OPENAI_API_KEY")
+}
+
+test "provider failures never quote the response" {
+    let f = provider_failure("Error 401, Message: secret")
+    assert f.permanent && f.message == "Antigravity provider error (HTTP 401). Check your provider credentials and model access."
+}

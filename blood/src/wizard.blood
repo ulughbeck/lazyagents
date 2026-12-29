@@ -1,0 +1,209 @@
+/// `lazyagents init`: turns the current folder into an agent.
+namespace lazyagents
+
+const SOUL_WRITER: str = "You write precise system prompts for small AI agents. Return only the finished Markdown system prompt. Do not use a code fence. Define the agent's identity, purpose, operating principles, boundaries, and response style. Keep it concise and useful. Do not invent tools, skills, files, or facts that were not supplied."
+
+const LAUNCHER: str = r##"#!/bin/sh
+set -eu
+
+launcher=$0
+while [ -L "$launcher" ]; do
+  launcher_dir=$(CDPATH= cd -- "$(dirname -- "$launcher")" && pwd)
+  link=$(readlink "$launcher")
+  case "$link" in
+    /*) launcher=$link ;;
+    *) launcher=$launcher_dir/$link ;;
+  esac
+done
+
+agent_dir=$(CDPATH= cd -- "$(dirname -- "$launcher")" && pwd)
+cd "$agent_dir"
+exec lazyagents chat "$@"
+"##
+
+pub fn wizard_run(root: str) needs { Sys } fails { Error } {
+    let a = App.new(root)
+    let done: Result<(), Error> = try a.setup()
+    a.spin_stop()
+    a.tty.cook()
+    let .Err(e) = done else { return }
+    if e.kind is .Cancelled | .Interrupted { oline("Setup cancelled."); return }
+    fail e.clone()
+}
+
+/// A file that setup replaces, as it was.
+struct OldFile {
+    path: str
+    /// Contents and mode, when it existed.
+    was: Option<(Vec<u8>, u32)>
+}
+
+priv fn shown_path(p: str) -> str needs { std.sys.Env } {
+    if env("HOME") is .Some(h) && below(h, p) is .Some(rest) { return if rest.is_empty() { "~" } else { "~/$rest" } }
+    p.clone()
+}
+
+priv fn echo_answer_line(label: str, value: str) needs { Sys } {
+    oline(if std.sys.Stdio.is_tty(1) { "> $label: \u{1b}[1m$value\u{1b}[0m" } else { "> $label: $value" })
+}
+
+/// A launcher name from an agent name.
+priv fn make_slug(name: str) -> Result<str, str> {
+    let slug = ""
+    let gap = false
+    let raw: [u8] = name
+    for b in raw {
+        if std.text.is_ascii_alnum(b) {
+            if gap && !slug.is_empty() { slug.push("-") }
+            slug.push_byte(std.text.ascii_lower(b))
+            gap = false
+        } else { gap = true }
+    }
+    if slug.is_empty() { return .Err("the agent name must contain at least one letter or number") }
+    // The launcher shares the agent folder with the working directory.
+    if slug == "workspace" { return .Err("the agent name \"workspace\" is reserved; choose another name") }
+    .Ok(slug)
+}
+
+pub fn App.setup(mut a: App) needs { Sys } fails { Error } {
+    let found = harness_installed()
+    if found.len() == 0 { fail err("no supported harness is installed. Install one of ${std.text.join([h.command() for h in HARNESSES], ", ")}") }
+    oline("Create an Agent in ${shown_path(a.root)}\n")
+    let at = a.pick(Ask { message: "Select harness runtime", choices: choices_of([h.display_name() for h in found]) })?[0]
+    let h = found[at]
+    echo_answer_line("Harness", h.display_name())
+    let name = a.ask_text("What is your Agent name:", "", .None) { t => make_slug(t).err() }?.trim()
+    let slug = make_slug(name).ok() ?? ""
+    echo_answer_line("Agent name", name)
+    let about = a.ask_text("Describe what your Agent does:", "", .None) { t => if blank(t) { .Some("the agent description cannot be empty") } else { .None } }?.trim()
+    echo_answer_line("Agent description", about)
+
+    let p = paths(a.root)
+    let files: Vec<OldFile> = [old_file(p.config)?, old_file(p.soul)?, old_file(pjoin(a.root, slug))?]
+    let existing = [f.path.clone() for f in files if f.was.is_some()]
+    if existing.len() > 0 {
+        oline("\nSetup will replace:")
+        for f in existing { oline("  ${shown_path(f)}") }
+        if !a.confirm("Replace these files", false)? { fail Error.of(.Cancelled, "operation cancelled") }
+    }
+    a.ensure_signed_in(h)?
+    let workspace = pjoin(a.root, "workspace")
+    let had_state = exists(p.state)
+    let had_workspace = exists(workspace)
+    create_structure(a.root)?
+    let done: Result<(), Error> = try a.create_agent(h, name, slug, about)
+    if done is .Err(e) {
+        let undone: Result<(), Error> = try restore_files(files)
+        // Report the setup failure, not a later cleanup failure.
+        if undone is .Err(u) { eline("warning: could not undo setup changes: ${u.text}") }
+        if !had_state { remove_tree_quiet(p.state) }
+        if !had_workspace { remove_tree_quiet(workspace) }
+        if e.is_protocol() { fail err(friendly_error(h.display_name(), e, [])) }
+        fail e.clone()
+    }
+    oline("Agent Created ./$slug")
+    let question = "Install a global launcher in ~/.local/bin"
+    let install = a.confirm(question, false) catch { e => if e.kind is .Cancelled { false } else { fail e } }
+    echo_answer_line(question, if install { "Yes" } else { "No" })
+    if install { install_link(pjoin(a.root, slug), slug)? }
+    oline("\nReady. Run ./$slug")
+}
+
+priv fn old_file(p: str) -> OldFile needs { Sys } fails { Error } {
+    let .Some(st) = lstat_of(p) else { return OldFile { path: p.clone(), was: .None } }
+    ensure(st.kind is .File, "$p is not a regular file; move it before initialization")?
+    OldFile { path: p.clone(), was: .Some((read_bytes(p)?, st.mode.to_u32() & 0o7777)) }
+}
+
+priv fn restore_files(files: Vec<OldFile>) needs { Sys } fails { Error } {
+    for f in files {
+        if f.was is .Some(w) { replace_file(f.path, w.0, w.1, false)? } else { remove_quiet(f.path) }
+    }
+}
+
+pub fn App.create_agent(mut a: App, h: Harness, name: str, slug: str, about: str) needs { Sys } fails { Error } {
+    let config = AgentConfig.new(name, slug, about, h.id())
+    config.color = .Some(random_color())
+    let _ = a.install_adapter(h, false)?
+    let l = launch(a.root, h.id(), SOUL_WRITER)?
+    a.cancel_begin()?
+    a.abortable = true
+    a.spin("Preparing harness...")
+    let started: Result<Client, Error> = try a.connect(move l, a.root.clone(), [], .None, .None)
+    a.spin_stop()
+    a.abortable = false
+    a.cancel_end()
+    let c: Client = match move started {
+        .Ok(x) => x.clone()
+        .Err(e) => fail e.clone()
+    }
+    let soul: Result<str, Error> = try a.describe_agent(mut c, mut config)
+    c.close(mut a)
+    a.spin_stop()
+    a.abortable = false
+    a.cancel_end()
+    match soul {
+        .Err(e) => fail e.clone()
+        .Ok(text) => {
+            write_file(paths(a.root).soul, "${text.trim()}\n")?
+            write_config(a.root, config.to_json())?
+            replace_file(pjoin(a.root, slug), LAUNCHER, 0o755, false)?
+        }
+    }
+}
+
+/// Asks for the model settings, then lets the agent write its own instructions.
+pub fn App.describe_agent(mut a: App, mut c: Client, mut config: AgentConfig) -> str needs { Sys } fails { Error } {
+    config.settings.model = a.choose_setting(mut c, .Model, "Select model for your Agent:", "Model")?
+    config.settings.thinking = a.choose_setting(mut c, .Thinking, "Select reasoning level for your Agent:", "Reasoning level")?
+    let asked: Vec<str> = []
+    while next_extra(c, asked, true) is .Some(o) {
+        asked.push(o.id.clone())
+        let .Some(v) = a.choose_value(o)? else { fail Error.of(.Cancelled, "operation cancelled") }
+        if v != o.value { a.set_option(mut c, o.id, v)? }
+        config.settings.extra.push((o.id.clone(), v))
+    }
+    sort_pairs(mut config.settings.extra)
+    a.cancel_begin()?
+    a.spin("Creating SOUL.md...")
+    a.abortable = true
+    a.mode = .Silent
+    let request = "Create the system prompt for this agent.\n\nName: ${config.name}\nDescription: ${config.description}"
+    let done: Result<str, Error> = try a.prompt(mut c, [text_block(request)], .None)
+    a.abortable = false
+    match done {
+        .Ok(text) => { ensure(!blank(text), "the harness returned an empty SOUL.md")?; text.clone() }
+        .Err(e) => {
+            if e.kind is .Cancelled | .Interrupted {
+                // The adapter closes next, even if it ignores cancellation.
+                let _ = try a.cancel_prompt(mut c)
+                fail Error.of(.Cancelled, "operation cancelled")
+            }
+            fail err("${c.friendly(e)}\n${e.text}\n${std.text.join(c.diagnostics(), "\n")}")
+        }
+    }
+}
+
+pub fn App.choose_setting(mut a: App, mut c: Client, kind: OptionKind, message: str, name: str) -> Option<str> needs { Sys } fails { Error } {
+    let .Some(o) = find_option(c.options, kind) else { echo_answer_line(name, "default"); return .None }
+    let at = a.pick(Ask { message: message.clone(), choices: o.menu(), cursor: o.cursor() })?[0]
+    let picked = o.choices[at].clone()
+    a.set_option(mut c, o.id, jstr(picked.value))?
+    echo_answer_line(name, picked.label)
+    .Some(picked.value.clone())
+}
+
+priv fn install_link(launcher: str, slug: str) needs { Sys } fails { Error } {
+    let .Some(home) = env("HOME") else { fail err("HOME is not set") }
+    let bin = pjoin(home, ".local/bin")
+    mkdirs(bin)?
+    let link = pjoin(bin, slug)
+    ensure(lstat_of(link).is_none(), "$link already exists; the local launcher is still ready")?
+    symlink(resolve(launcher)?, link)?
+    oline("Linked $link")
+}
+
+test "launcher names" {
+    assert make_slug(" My  Agent 2! ") == .Ok("my-agent-2")
+    assert make_slug("--").is_err() && make_slug("Workspace").is_err()
+}

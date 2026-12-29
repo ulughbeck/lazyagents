@@ -1,0 +1,342 @@
+/// A rebuildable cache of what the picker, search and prompt history need from each log.
+///
+/// The JSONL logs stay canonical. The index is thrown away whenever it is missing, damaged or
+/// from another version. Logs are append-only, so a log that grew is read from where the
+/// previous scan stopped. The file format is the one that the Rust version writes.
+namespace lazyagents
+
+pub const INDEX_VERSION: u32 = 4
+/// The picker needs only a short preview, even for very large messages.
+const PREVIEW_CHARS: u64 = 240
+pub const HISTORY_LIMIT: u64 = 1000
+
+@derive(std.Json)
+pub struct LogEntry {
+    // The log as it was when scanned. Any difference means it must be looked at again.
+    pub size: u64 = 0
+    pub mtime: i64 = 0
+    pub mtime_nsec: i64 = 0
+    pub inode: u64 = 0
+    /// End of the last complete line that was read.
+    pub scanned: u64 = 0
+    /// Missing when the header is damaged or not written yet.
+    pub id: Option<str> = .None
+    pub harness: str = ""
+    pub native: str = ""
+    pub instruction_hash: Option<str> = .None
+    pub segment: u64 = 0
+    pub turns: u64 = 0
+    pub uncertain: bool = false
+    pub deferred: bool = false
+    pub compacted: bool = false
+    pub legacy: bool = false
+    pub settings: Option<std.json.Value> = .None
+    pub last_message: str = ""
+    pub last_message_at: Option<str> = .None
+    pub assistant_open: bool = false
+    /// Byte offsets of the most recent user prompts, oldest first.
+    pub prompts: Vec<u64> = []
+    /// Hash of the latest prompt, to drop immediate repeats without keeping its text.
+    pub last_prompt: u64 = 0
+}
+
+@derive(std.Json)
+priv struct IndexFile { version: u32, logs: Map<str, LogEntry> }
+
+@derive(std.Json)
+pub struct Titles { pub version: u32, pub titles: Map<str, str> }
+
+pub struct Index {
+    pub logs: Map<str, LogEntry>
+    /// Sorted. UUID v7 file names sort by creation time.
+    pub names: Vec<str>
+}
+
+/// A damaged store reads as empty.
+pub fn read_titles(dir: str) -> Map<str, str> needs { std.sys.Fs } {
+    let p = "$dir/titles.json"
+    if is_symlink(p) { return Map.new() }
+    let bytes = read_bytes(p) ?? []
+    let store: Result<Titles, std.json.Bad> = try std.json.decode_bytes<Titles>(bytes)
+    if store is .Ok(t) { t.titles.clone() } else { Map.new() }
+}
+
+priv fn log_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let found: Result<Vec<std.sys.DirEntry>, Error> = try list_dir(dir)
+    match found {
+        .Ok(all) => {
+            let names = [e.name.clone() for e in all if e.kind is .File && e.name.ends_with(".jsonl") && e.name.len() > 6]
+            names.sort()
+            names
+        }
+        .Err(e) => if e.kind is .NotFound { [] } else { fail e.clone() }
+    }
+}
+
+/// Loads the index and brings it up to date with the logs in `dir`.
+/// Unchanged logs cost one `stat` each and are never opened.
+pub fn Index.load(dir: str) -> Index needs { Sys } fails { Error } {
+    let names = log_names(dir)?
+    let p = "$dir/index.json"
+    let logs: Map<str, LogEntry> = Map.new()
+    let changed = false
+    if !is_symlink(p) && exists(p) {
+        let stored: Result<IndexFile, std.json.Bad> = try std.json.decode_bytes<IndexFile>(read_bytes(p) ?? [])
+        match move stored {
+            .Ok(f) => if f.version == INDEX_VERSION { logs = f.logs.clone() } else { changed = true }
+            // Rebuild silently: a damaged or outdated index loses nothing.
+            .Err(_) => changed = true
+        }
+    }
+    let known = logs.keys()
+    for k in known { if (try names.binary_search(k)).is_err() { let _ = logs.remove(k); changed = true } }
+    for n in names {
+        let path = "$dir/$n"
+        let previous = logs.lookup(n)
+        let scanned: Option<LogEntry> = .None
+        if stat_of(path) is .Some(st) && st.kind is .File {
+            if previous is .Some(e) && e.is_current(st) { continue }
+            let from = if previous is .Some(e) && e.can_resume(st) { e.clone() } else { LogEntry {} }
+            scanned = (try scan(path, move from, st)).ok()
+        }
+        if move scanned is .Some(e) { logs.insert(n.clone(), move e); changed = true }
+        // An unreadable log must not hide the others. It is tried again next time.
+        else if logs.remove(n).is_some() { changed = true }
+    }
+    if changed {
+        // The index is only a cache, so a read-only directory must not break reading.
+        let _ = try replace_file(p, std.json.encode(IndexFile { version: INDEX_VERSION, logs: logs.clone() }), 0o644, false)
+    }
+    names.retain({ n => logs.contains(n) })
+    Index { logs, names }
+}
+
+pub fn Index.entry(x: Index, name: str) -> LogEntry { x.logs.lookup(name) ?? LogEntry {} }
+
+/// The logs of a conversation. Segment numbers survive clock changes. Pre-0.3 files sort by
+/// their original UUIDv7 names before the first numbered segment.
+pub fn Index.segments(x: Index, id: str) -> Vec<str> {
+    let found: Vec<(u64, str)> = []
+    for n in x.names {
+        if x.logs.get_view(n) is .Some(e) && opt_eq(e.id, id) { found.push((e.segment, n.clone())) }
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    [f.1.clone() for f in found]
+}
+
+pub fn Index.sessions(x: Index) -> Vec<SessionSummary> {
+    let ids: Map<str, bool> = Map.new()
+    for n in x.names { if x.logs.get_view(n) is .Some(e) && e.id is .Some(id) { ids.insert(id.clone(), true) } }
+    let out: Vec<SessionSummary> = []
+    // Group once, so that many conversations do not each walk every log.
+    let groups: Map<str, Vec<(u64, str)>> = Map.new()
+    for n in x.names {
+        if x.logs.get_view(n) is .Some(e) && e.id is .Some(id) { groups.push_entry(id.clone(), (e.segment, n.clone())) }
+    }
+    for id in ids.keys_view() {
+        let logs = groups.lookup(id) ?? []
+        logs.sort_by { a, b => a.0.cmp(b.0) }
+        if x.summary(id, [l.1.clone() for l in logs]) is .Some(s) && !s.last_message.is_empty() { out.push(s.clone()) }
+    }
+    out
+}
+
+/// Old command lines may still use an ACP id. Never guess if it collides.
+pub fn Index.resolve(x: Index, requested: str) -> str fails { Error } {
+    let found: Vec<str> = []
+    for n in x.names {
+        let .Some(e) = x.logs.get_view(n) else { continue }
+        if opt_eq(e.id, requested) { return requested.clone() }
+        if e.native == requested && e.id is .Some(id) && !found.contains(id) { found.push(id.clone()) }
+    }
+    if found.len() == 0 { return requested.clone() }
+    ensure(found.len() == 1, "ambiguous native session ID, use the conversation ID from /sessions")?
+    found[0].clone()
+}
+
+pub fn Index.find(x: Index, id: str) -> Option<SessionSummary> { x.summary(id, x.segments(id)) }
+
+priv fn Index.summary(x: Index, id: str, names: Vec<str>) -> Option<SessionSummary> {
+    if names.len() == 0 { return .None }
+    let harnesses: Vec<str> = []
+    let preview = names[names.len() - 1].clone()
+    for n in names {
+        let e = x.logs.get_view(n)?
+        if !harnesses.contains(e.harness) { harnesses.push(e.harness.clone()) }
+        if !e.last_message.is_empty() { preview = n.clone() }
+    }
+    let latest = x.logs.get_view(names[names.len() - 1])?
+    let shown = x.logs.get_view(preview)?
+    .Some(SessionSummary {
+        id: id.clone(), harness: latest.harness.clone(), harnesses,
+        last_message: shown.last_message.clone(), last_message_at: shown.last_message_at.clone(),
+    })
+}
+
+priv fn LogEntry.is_current(e: LogEntry, st: std.sys.Stat) -> bool {
+    e.size == st.len && e.mtime == st.modified.ns / 1_000_000_000 && e.mtime_nsec == st.modified.ns % 1_000_000_000 && e.inode == st.inode
+}
+
+/// Whether the log only grew since the last scan.
+priv fn LogEntry.can_resume(e: LogEntry, st: std.sys.Stat) -> bool {
+    e.scanned > 0 && e.scanned <= e.size && e.size < st.len && e.inode == st.inode
+}
+
+/// A field counts only when it is a string.
+priv fn field(c: std.json.Cursor, key: str) -> Option<str> { (try c.opt_str(key)).ok() ?? .None }
+priv fn flag(c: std.json.Cursor, key: str) -> Option<bool> { (try c.opt_bool(key)).ok() ?? .None }
+
+priv fn sub(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> { (try c.opt_field(key)).ok() ?? .None }
+
+/// Whether the line is one complete JSON object.
+priv fn whole_object(line: [u8]) -> bool {
+    let c = std.json.Cursor.new(line)
+    try {
+        if !(c.kind()? is .Object) { return false }
+        c.skip_value()?
+        c.at_end()
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn LogEntry.apply(mut e: LogEntry, c: std.json.Cursor, offset: u64) {
+    let assistant = false
+    let content: Option<str> = .None
+    match field(c, "type") ?? "" {
+        "turn_start" => { e.uncertain = true; e.deferred = flag(c, "deferred") ?? false }
+        "turn_end" => { e.turns += 1; e.uncertain = flag(c, "accepted") == .Some(false) }
+        "model_settings" => if sub(c, "settings") is .Some(s) {
+            if (try s.decode<std.json.Value>()).ok() is .Some(v) && read_settings(v).is_some() { e.settings = .Some(v.clone()) }
+        }
+        "message" => {
+            content = field(c, "content")
+            if content is .Some(t) && opt_eq(field(c, "role"), "user") { e.remember_prompt(t, offset) }
+        }
+        "stream" => if sub(c, "event") is .Some(ev) {
+            match field(ev, "event") ?? "" {
+                "assistant" => { assistant = true; content = field(ev, "data") }
+                "compaction" => if sub(ev, "data") is .Some(d) && opt_eq(field(d, "status"), "completed") { e.compacted = true }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    if content is .Some(t) && !t.is_empty() {
+        // Assistant text arrives in chunks. Chunks of one answer form one preview.
+        if !assistant || !e.assistant_open { e.last_message = "" }
+        let used = e.last_message.char_count()
+        if used < PREVIEW_CHARS { e.last_message.push(first_chars(t, PREVIEW_CHARS - used)) }
+        e.last_message_at = field(c, "created_at")
+    }
+    e.assistant_open = assistant
+}
+
+priv fn LogEntry.remember_prompt(mut e: LogEntry, prompt: str, offset: u64) {
+    let hash = fnv1a(prompt)
+    if e.prompts.len() > 0 && e.last_prompt == hash { return }
+    if e.prompts.len() == HISTORY_LIMIT { let _ = try e.prompts.remove(0) }
+    e.prompts.push(offset)
+    e.last_prompt = hash
+}
+
+/// Reads the part of a log that `e` has not seen and gives the updated entry.
+priv fn scan(path: str, move from: LogEntry, st: std.sys.Stat) -> LogEntry needs { Sys } fails { Error } {
+    let e = move from
+    let fd = open_raw(path, std.os.O_RDONLY, 0)?
+    defer close_raw(fd)
+    // A scan always stops after a newline. Anything else means the log was rewritten.
+    if e.scanned > 0 && !(line_at(fd, e.scanned - 1) is .Some(b) && b.len() == 0) { e = LogEntry {} }
+    let data = read_from(fd, e.scanned)?
+    let at: u64 = 0
+    let warned = false
+    let bytes = data.view_of()
+    while at < bytes.len {
+        let end = std.bytes.find_byte(bytes, at, bytes.len, '\n')
+        // A line that is still being written. Read it next time.
+        if end == bytes.len { break }
+        let line: [u8] = bytes[at..end]
+        let offset = e.scanned
+        e.scanned += end + 1 - at
+        at = end + 1
+        let problem = ""
+        if whole_object(line) {
+            let c = std.json.Cursor.new(line)
+            if offset == 0 {
+                e.harness = field(c, "harness") ?? ""
+                e.instruction_hash = field(c, "instruction_hash")
+                e.native = field(c, "acp_session_id") ?? ""
+                e.segment = ((try c.opt_u64("segment")).ok() ?? .None) ?? 0
+                let own = field(c, "conversation_id")
+                e.legacy = own.is_none()
+                if !e.native.is_empty() {
+                    e.id = .Some(own ?? if e.harness.is_empty() { e.native.clone() } else { "${e.harness}:${e.native}" })
+                } else { problem = "session header has no ACP ID" }
+            }
+            e.apply(c, offset)
+        } else if std.json.skip_ws(line, 0) < line.len { problem = if offset == 0 { "session header is damaged" } else { "skipped a damaged record" } }
+        // Reported once: the next scan starts after this line.
+        if !problem.is_empty() && !warned {
+            warned = true
+            eline("warning: could not read session $path: $problem")
+        }
+    }
+    e.size = st.len
+    e.mtime = st.modified.ns / 1_000_000_000
+    e.mtime_nsec = st.modified.ns % 1_000_000_000
+    e.inode = st.inode
+    e
+}
+
+priv fn read_from(fd: i32, from: u64) -> std.bytes.Bytes needs { std.os.Libc } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let f = std.os.from_raw(fd)
+    let moved: Result<u64, std.os.Errno> = try f.lseek(from.to_i64(), 0)
+    let _ = std.os.into_raw(move f)
+    if moved is .Err(e) { fail errno_err(e, "could not read") }
+    while read_raw(fd, mut out)? > 0 { }
+    out
+}
+
+/// The line that starts at `offset`, without its newline. `.None` when it cannot be read.
+priv fn line_at(fd: i32, offset: u64) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let out: Vec<u8> = []
+    let chunk: Vec<u8> = Vec.filled(4096, 0)
+    let at = offset
+    loop {
+        let f = std.os.from_raw(fd)
+        let got: Result<u64, std.os.Errno> = try f.pread(mut chunk.items.slice_mut(0, chunk.len()), at)
+        let _ = std.os.into_raw(move f)
+        let .Ok(n) = got else { return .None }
+        if n == 0 { return if out.len() == 0 { .None } else { .Some(move out) } }
+        let end = std.bytes.find_byte(chunk, 0, n, '\n')
+        out.push_bytes(chunk.view_of()[0..end])
+        if end < n { return .Some(move out) }
+        at += n
+        continue
+    }
+}
+
+/// Reads the user prompts stored at `offsets`. A record that is no longer a user prompt is
+/// skipped: the log changed since it was indexed.
+pub fn read_prompts(path: str, offsets: [u64]) -> Vec<str> needs { Sys } {
+    let out: Vec<str> = []
+    if offsets.len == 0 { return out }
+    let fd = open_raw(path, std.os.O_RDONLY, 0) ?? -1
+    if fd < 0 { return out }
+    defer close_raw(fd)
+    for at in offsets {
+        let .Some(line) = line_at(fd, at) else { break }
+        if !whole_object(line) { continue }
+        let c = std.json.Cursor.new(line)
+        if opt_eq(field(c, "type"), "message") && opt_eq(field(c, "role"), "user") && field(c, "content") is .Some(t) { out.push(t) }
+    }
+    out
+}
+
+/// A hash that stays the same across builds and versions.
+@overflow(wrap)
+pub fn fnv1a(text: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    let raw: [u8] = text
+    for b in raw { h = (h ^ b.to_u64()) * 0x100000001b3 }
+    h
+}

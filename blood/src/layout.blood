@@ -1,0 +1,179 @@
+/// Draws the editor below normal output.
+///
+/// Wrapping stays on, so the terminal can reflow normal scrollback on resize. The top of the
+/// editable region is saved after each draw; the terminal moves this saved cursor with its text.
+/// OSC 133 marks the region as transient, so supporting terminals also remove parts pushed into
+/// scrollback by a shrink.
+namespace lazyagents
+
+pub struct Region {
+    rows: u64 = 0
+    cursor_row: u64 = 0
+}
+
+struct Wrapped { rows: Vec<str>, row: u64, column: u64 }
+
+/// Splits `text` at `width` and finds where the byte `cursor` lands.
+priv fn wrap(text: str, wide: u64, cursor: u64) -> Wrapped {
+    let width = std.num.max<u64>(wide, 1)
+    let rows: Vec<str> = []
+    let line = ""
+    let column: u64 = 0
+    let w = Wrapped { rows: [], row: 0, column: 0 }
+    let at: u64 = 0
+    while at < text.len() {
+        if cursor == at { if column == width { w.row = rows.len() + 1; w.column = 0 } else { w.row = rows.len(); w.column = column } }
+        // Only internally generated styles reach this function.
+        if text.byte(at) == 0x1b {
+            let end = (text.find_from("m", at) ?? (text.len() - 1)) + 1
+            line.push(text[at..end])
+            at = end
+            continue
+        }
+        let end = text.next_grapheme(at)
+        let b = text.byte(at)
+        if b == '\n' {
+            rows.push(std.mem.replace(mut line, ""))
+            column = 0
+            at = end
+            continue
+        }
+        let g = text[at..end].clone()
+        let own = std.text.grapheme_width(g)
+        let cells = if b == '\t' { 8 - column % 8 } else { std.num.max<u64>(own, 1) }
+        if b == '\t' {
+            for _ in 0..cells {
+                if column == width { rows.push(std.mem.replace(mut line, "")); column = 0 }
+                line.push(" ")
+                column += 1
+            }
+        } else {
+            if column == width || column + std.num.min<u64>(cells, width) > width {
+                rows.push(std.mem.replace(mut line, ""))
+                column = 0
+                if cursor == at { w.row = rows.len(); w.column = 0 }
+            }
+            if cells > width {
+                // A two-cell grapheme cannot fit in a one-column terminal.
+                line.push("�")
+                column += 1
+            } else {
+                if own == 0 { line.push("◌") }
+                line.push(g)
+                column += cells
+            }
+        }
+        at = end
+    }
+    if cursor == text.len() {
+        if column == width { rows.push(std.mem.replace(mut line, "")); column = 0 }
+        w.row = rows.len()
+        w.column = column
+    }
+    rows.push(line)
+    if w.row == rows.len() { rows.push("") }
+    w.rows = move rows
+    w
+}
+
+priv fn layout(e: Editor, size: (u64, u64)) -> Wrapped needs { Sys } {
+    let (width, height) = size
+    // Keep prompt and input graphemes separate. A leading combining mark must not join the
+    // prompt's last space and hide the cursor's byte boundary.
+    let prefix = "${e.prompt()}\u{1b}[0m"
+    let input = wrap("$prefix${e.text}", width, e.cursor + prefix.len())
+    let menu = e.choices()
+    // Scroll the command list on short terminals.
+    let count = std.num.min<u64>(std.num.min<u64>(menu.len(), height.saturating_sub(1)), std.num.clamp<u64>(height / 2, 8, 14))
+    let capacity = std.num.min<u64>(height - count, 8)
+    let start = std.num.min<u64>((input.row + 1).saturating_sub(capacity), input.rows.len().saturating_sub(capacity))
+    let rows = [input.rows[i].clone() for i in start..std.num.min<u64>(start + capacity, input.rows.len())]
+    let from = (e.selected + 1).saturating_sub(count)
+    for i in from..std.num.min<u64>(from + count, menu.len()) {
+        let c = COMMANDS[menu[i]]
+        let here = i == e.selected
+        let name = c.1.clone()
+        while name.len() < 13 { name.push(" ") }
+        let text = wrap("${if here { ">" } else { " " }} $name ${c.2}", width, std.u64.MAX).rows[0].clone()
+        rows.push(if env("NO_COLOR").is_some() { text } else { "\u{1b}[${color(if here { "97" } else { LIGHT_GRAY })}m$text\u{1b}[0m" })
+    }
+    Wrapped { rows, row: input.row - start, column: input.column }
+}
+
+priv fn up(rows: u64) -> str { if rows > 0 { "\u{1b}[${rows}A" } else { "" } }
+
+/// Reflow changes the number of rows above and inside the region. Return to its saved start
+/// instead of moving up by the previous height.
+pub fn Region.resized(mut r: Region) needs { Sys } {
+    eout("\u{1b}[?2026h\u{1b}8\r\u{1b}[J")
+    r = Region {}
+}
+
+pub fn Region.clear(mut r: Region, height: u64) -> str {
+    // On a height reduction, the terminal may have scrolled the region's top.
+    let text = up(std.num.min<u64>(r.cursor_row, height - 1))
+    text.push("\r")
+    let rows = std.num.min<u64>(r.rows, height)
+    for i in 0..rows {
+        text.push("\u{1b}[K")
+        if i + 1 < rows { text.push("\u{1b}[1B\r") }
+    }
+    text.push(up(rows.saturating_sub(1)))
+    r = Region {}
+    text
+}
+
+pub fn Region.draw(mut r: Region, e: Editor, size: (u64, u64)) needs { Sys } {
+    let l = layout(e, size)
+    let text = "\u{1b}[?2026h\u{1b}[?25l\u{1b}[?7h"
+    text.push(r.clear(size.1))
+    // OSC 133 A starts a new shell prompt and clears active OSC 7501 records. A mid-turn
+    // draft is a continuation of the current prompt.
+    if !e.steering { text.push("\u{1b}]133;A;redraw=1\u{7}") }
+    for i in 0..l.rows.len() {
+        if i > 0 { text.push("\r\n") }
+        if i > 0 || e.steering { text.push("\u{1b}]133;P;k=s\u{7}") }
+        text.push(l.rows[i])
+    }
+    text.push(up(l.rows.len() - 1))
+    // Save after drawing: output may have scrolled to make room for input.
+    text.push("\r\u{1b}[0m\u{1b}7")
+    if l.row > 0 { text.push("\u{1b}[${l.row}B") }
+    text.push("\u{1b}[?25h\u{1b}[?2026l\r")
+    if l.column > 0 { text.push("\u{1b}[${l.column}C") }
+    eout(text)
+    r = Region { rows: l.rows.len(), cursor_row: l.row }
+}
+
+/// Prints complete lines where the editor was and draws it again below them.
+pub fn Region.print_above(mut r: Region, lines: str, e: Editor, size: (u64, u64)) needs { Sys } {
+    if !lines.is_empty() {
+        let text = "\u{1b}[?2026h\u{1b}[?25l"
+        text.push(r.clear(size.1))
+        text.push(lines)
+        eout(text)
+    }
+    r.draw(e, size)
+}
+
+/// Removes the editor and leaves the submitted text. `literal` keeps a slash-prefixed message.
+pub fn Region.finish(mut r: Region, line: str, size: (u64, u64), literal: bool) needs { Sys } {
+    let text = "\u{1b}[?2026h\u{1b}[?25l"
+    text.push(r.clear(size.1))
+    text.push("\u{1b}]133;C\u{7}\u{1b}[?7h")
+    if !blank(line) && (literal || parse_command(line.trim()).is_none()) {
+        text.push("\u{1b}[${color("0;97")}m| \u{1b}[0m\u{1b}[${color("0;1;97")}m${line.replace("\n", "\r\n")}\u{1b}[0m\r\n")
+    }
+    text.push("\u{1b}[0m\u{1b}[?25h\u{1b}[?2026l")
+    eout(text)
+}
+
+test "wrapping places the cursor" {
+    let w = wrap("ab界c", 3, 2)
+    assert w.rows == ["ab", "界c"] && w.row == 1 && w.column == 0
+    let full = wrap("abc", 3, 3)
+    assert full.rows == ["abc", ""] && full.row == 1 && full.column == 0
+    assert wrap("界", 1, 0).rows == ["�"]
+    let t = wrap("a\n\tb", 80, 3)
+    assert t.row == 1 && t.column == 8
+}

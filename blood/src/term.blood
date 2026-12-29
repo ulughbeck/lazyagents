@@ -1,0 +1,366 @@
+/// Terminal-only integrations. Never send control sequences to a pipe.
+namespace lazyagents
+
+pub const LIGHT_GRAY: str = "38;5;250"
+pub const DARK_GRAY: str = "38;5;242"
+
+/// What the terminal answered when chat started.
+@derive(Copy)
+pub struct Features {
+    pub known: bool = false
+    pub light: bool = false
+    pub graphics: bool = false
+    pub progress: bool = false
+}
+
+/// Process-wide terminal knowledge. Everything runs on one thread.
+pub service Ui {
+    fn features() -> Features
+    fn set_features(f: Features)
+}
+
+pub layer Ui.Live: Ui {
+    let state: std.sync.Shared<std.sync.Mutex<Features>> = std.sync.Shared.new_mutex<Features>(Features {})
+    fn features() -> Features { std.sync.Shared.with_mutex(state, { mut f => f }) }
+    fn set_features(f: Features) { std.sync.Shared.with_mutex(state, { mut old => old = f }) }
+}
+
+pub fn interactive() -> bool needs { std.sys.Stdio } { std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) }
+pub fn fancy() -> bool needs { std.sys.Stdio, std.sys.Env } { interactive() && !opt_eq(env("TERM"), "dumb") }
+
+/// Darker grays on a light background.
+pub fn color(code: str) -> str needs { Ui } {
+    if !Ui.features().light { return code.clone() }
+    match code {
+        "38;5;250" => "38;5;238"
+        "38;5;242" => "38;5;243"
+        "93" => "38;5;130"
+        "97" => "39"
+        "0;97" => "0;39"
+        "0;1;97" => "0;1;39"
+        _ => code.clone()
+    }
+}
+
+// ---- program status, OSC 7501 ----
+
+/// Only fixed values. A terminal can surface these outside the chat.
+@derive(Copy, Eq)
+pub enum Status { Idle, Working, Permission, Question, Done, Error }
+
+priv fn report(state: str) needs { Sys } { out("\u{1b}]7501;state=$state:app=lazyagents\u{1b}\\") }
+
+priv fn Status.send(s: Status) needs { Sys } {
+    report(match s {
+        .Idle => "idle", .Working => "working", .Permission => "blocked:kind=permission", .Question => "blocked:kind=question",
+        .Done => "done", .Error => "error",
+    })
+}
+
+pub fn App.status_begin(mut a: App) needs { Sys } { if fancy() { a.status = .Some(.Idle); Status.Idle.send() } }
+
+pub fn App.set_status(mut a: App, s: Status) needs { Sys } {
+    let .Some(current) = a.status else { return }
+    if current == s { return }
+    // OSC 9;4 progress expires on some terminals, so it repeats while a turn works.
+    if Ui.features().progress {
+        a.progress_stop()
+        if s is .Working { out("\u{1b}]9;4;3\u{7}"); a.progress_due = .Some(now() + 1000 * MS) }
+    }
+    s.send()
+    a.status = .Some(s)
+}
+
+pub fn App.progress_stop(mut a: App) needs { Sys } {
+    if a.progress_due.is_some() { a.progress_due = .None; out("\u{1b}]9;4;0\u{7}") }
+}
+
+pub fn App.status_end(mut a: App) needs { Sys } {
+    a.progress_stop()
+    if a.status.is_some() { a.status = .None; report("clear") }
+}
+
+// ---- title and folder ----
+
+/// Saves the tab and window titles before setting them. Never asks the terminal for the old
+/// title, since replies can end up in the editor.
+pub fn title_begin(title: str) -> bool needs { Sys } {
+    if !fancy() || title.is_empty() || has_control(title) { return false }
+    out("\u{1b}[22;0t\u{1b}]0;$title\u{7}")
+    true
+}
+
+pub fn title_end() needs { Sys } { out("\u{1b}[23;0t") }
+
+pub fn report_folder(p: str) needs { Sys } { out("\u{1b}]7;${file_uri(p)}\u{1b}\\") }
+
+// ---- startup probe ----
+
+/// One bounded probe per chat, before the editor takes the keyboard. Typing stays queued.
+pub fn App.probe_terminal(mut a: App) needs { Sys } {
+    if !fancy() { return }
+    let term = env("TERM") ?? ""
+    let app = env("TERM_PROGRAM") ?? ""
+    let rex = env("REX_BLOCK").is_some()
+    let windows = env("WT_SESSION").is_some()
+    let kitty = term.contains("kitty") || term.contains("ghostty") || one_of(app, ["ghostty", "WezTerm", "kitty"]) || rex
+    // Query native status separately from the OSC 9 progress fallback. Some terminals treat
+    // OSC 9 as a desktop notification.
+    let candidate = !rex && (kitty || app == "vscode" || windows)
+    if (try a.tty.raw(false)).is_ok() {
+        out("\u{1b}[?2004h\u{1b}]10;?\u{1b}\\\u{1b}]11;?\u{1b}\\${if candidate { "\u{1b}]7501;?\u{1b}\\" } else { "" }}${if kitty { "\u{1b}_Gi=31,a=q,t=d,f=24,s=1,v=1;AAAA\u{1b}\\" } else { "" }}")
+        let deadline = now() + 100 * MS
+        while now() < deadline {
+            let _ = a.wait([], deadline, true)
+            a.tty.hold_typing()
+            if a.tty.foreground.is_some() && a.tty.background.is_some() && (!candidate || a.tty.has_status) && (!kitty || a.tty.has_graphics) { break }
+        }
+        out("\u{1b}[?2004l")
+        a.tty.cook()
+    }
+    let light = if a.tty.background is .Some(bg) { bg > (a.tty.foreground ?? 128) } else {
+        let fields = (env("COLORFGBG") ?? "").split(";")
+        fields.len() > 1 && one_of(fields[fields.len() - 1], ["7", "15"])
+    }
+    Ui.set_features(Features {
+        known: true, light, graphics: a.tty.has_graphics,
+        progress: candidate && !a.tty.has_status && (term.contains("ghostty") || one_of(app, ["ghostty", "vscode"]) || windows),
+    })
+}
+
+// ---- links, OSC 8 ----
+
+pub fn file_uri(p: str) -> str {
+    let uri = "file://"
+    let raw: [u8] = p
+    for b in raw {
+        if std.text.is_ascii_alnum(b) || b == '/' || b == '-' || b == '.' || b == '_' || b == '~' { uri.push_byte(b) } else {
+            uri.push("%")
+            uri.push_hex_u64_upper(b.to_u64(), 2)
+        }
+    }
+    uri
+}
+
+/// An existing, harmless file of the agent that `dest` names.
+pub fn local_file(root: str, dest: str) -> Option<str> needs { Sys } {
+    let raw = after(dest, "file://") ?? dest
+    if raw != dest && !raw.starts_with("/") { return .None }
+    let p = ""
+    std.enc.push_percent_decode_lossy(mut p, raw)
+    if has_control(p) || p.contains("://") || p.starts_with("//") || p.len() > 2048 || p.is_empty() { return .None }
+    if p.starts_with("/") && below(root, p).is_none() { return .None }
+    if p.split("/").contains("..") { return .None }
+    for f in [pjoin(pjoin(root, "workspace"), p), pjoin(root, p)] {
+        let found: Result<str, Error> = try resolve(f)
+        let .Ok(real) = found else { continue }
+        let rel = below(root, real)?
+        return if sensitive(rel) || !is_file(real) { .None } else { .Some(real.clone()) }
+    }
+    .None
+}
+
+priv fn link_target(root: str, dest: str) -> Option<str> needs { Sys } {
+    if dest.is_empty() || dest.len() > 2048 || has_control(dest) { return .None }
+    let web: Option<str> = if after(dest, "https://") is .Some(r) { .Some(r) } else { after(dest, "http://") }
+    if web is .Some(rest) {
+        let host = rest.split("/")[0].split("?")[0].split("#")[0].clone()
+        return if host.is_empty() || host.contains("@") || rest.contains("\\") || rest.contains(" ") { .None } else { .Some(dest.clone()) }
+    }
+    .Some(file_uri(local_file(root, dest)?))
+}
+
+pub fn term_link(label: str, dest: str) -> str needs { Sys } {
+    if !Ui.features().known { return label.clone() }
+    let here = cwd() ?? "/"
+    if link_target(here, dest) is .Some(uri) { "\u{1b}]8;;$uri\u{1b}\\$label\u{1b}]8;;\u{1b}\\" } else { label.clone() }
+}
+
+/// Whether `b` is one of the ASCII marks in `marks`. A byte of a longer character never matches,
+/// so what remains always starts and ends at a character boundary.
+priv fn is_one_of_bytes(b: u8, marks: [u8]) -> bool {
+    for m in marks { if m == b { return true } }
+    false
+}
+
+pub fn trim_word(word: str) -> str {
+    let w = word.trim()
+    let from: u64 = 0
+    while from < w.len() && is_one_of_bytes(w.byte(from), "([\"'") { from += 1 }
+    let to = w.len()
+    while to > from && is_one_of_bytes(w.byte(to - 1), ".,!)]\"';:") { to -= 1 }
+    w[from..to].clone()
+}
+
+/// Links the addresses and local files in running text.
+pub fn auto_links(text: str) -> str needs { Sys } {
+    if !Ui.features().known { return text.clone() }
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let (from, to) = std.text.next_word(text, at)
+        if from >= to { break }
+        out.push(text[at..from])
+        let word = text[from..to].clone()
+        at = to
+        let dest = trim_word(word)
+        let web = dest.starts_with("https://") || dest.starts_with("http://")
+        if !dest.is_empty() && (web || (dest.len() <= 512 && (dest.contains("/") || dest.contains(".")) && !dest.contains("://"))) {
+            let i = word.find(dest) ?? 0
+            out.push(word[0..i])
+            out.push(term_link(dest, dest))
+            out.push(word[i + dest.len()..word.len()])
+        } else { out.push(word) }
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+// ---- clipboard, OSC 52 ----
+
+/// `.Some(true)` copies the last code block and `.Some(false)` the last reply.
+pub fn copy_shortcut(k: Key) -> Option<bool> {
+    if k.shift || !(k.ctrl_with("o") || (k.alt && !k.ctrl && k.code == 111)) || (k.ctrl && k.alt) { return .None }
+    .Some(k.alt)
+}
+
+/// Write-only. Never asks for clipboard contents.
+pub fn copy_answer(answer: str, code: bool) -> str needs { Sys } {
+    if !fancy() { return "Clipboard unavailable." }
+    if answer.is_empty() { return "No reply to copy." }
+    let text = answer.clone()
+    if code {
+        let block: Option<str> = .None
+        for m in marks_of(answer) { if m is .CodeBlock { text: t, .. } { block = .Some(t.clone()) } }
+        let .Some(b) = block else { return "No code block in the last reply." }
+        text = b
+    }
+    text = sanitize(text)
+    if text.is_empty() { return "Nothing to copy." }
+    if text.len() > 1024 * 1024 { return "Too large to copy (1 MiB limit)." }
+    out("\u{1b}]52;c;${base64(text)}\u{1b}\\")
+    if code { "Sent last code block to clipboard." } else { "Sent last reply to clipboard." }
+}
+
+pub fn base64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .Standard) }
+
+// ---- images, the Kitty graphics protocol ----
+
+const MAX_IMAGE: u64 = 5 * 1024 * 1024
+
+/// A bounded, re-encoded thumbnail. No filenames and no bytes from ACP reach the terminal.
+priv fn thumbnail(bytes: [u8], size: (u64, u64)) -> Option<str> {
+    if bytes.len > MAX_IMAGE || size.0 < 4 || size.1 < 4 { return .None }
+    let made: Result<(Vec<u8>, u64, u64), image.Error> = try {
+        let caps = image.Caps { max_pixels: 16_000_000, ..image.Caps.default() }
+        let src = image.decode(bytes, caps)?
+        if src.w == 0 || src.h == 0 || src.w > 8192 || src.h > 8192 { return .None }
+        let max_w = std.num.min<u64>(std.num.min<u64>(size.0 - 2, 52) * 16, src.w.to_u64())
+        let max_h = std.num.min<u64>(std.num.min<u64>(size.1 / 2, 14) * 32, src.h.to_u64())
+        // Keep the shape. The tighter side decides.
+        let w = max_w
+        let h = std.num.max<u64>(src.h.to_u64() * w / src.w.to_u64(), 1)
+        if h > max_h { h = max_h; w = std.num.max<u64>(src.w.to_u64() * h / src.h.to_u64(), 1) }
+        let small = if w == src.w.to_u64() && h == src.h.to_u64() { move src } else { image.resize(src, w.to_u32(), h.to_u32())? }
+        (image.png_encode(small)?, (w + 15) / 16, (h + 31) / 32)
+    }
+    let .Ok(m) = made else { return .None }
+    let data = base64(m.0)
+    let out = ""
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min<u64>(at + 4096, data.len())
+        let more = if end < data.len() { 1u64 } else { 0u64 }
+        out.push(if at == 0 { "\u{1b}_Ga=T,f=100,t=d,q=2,c=${m.1},r=${m.2},m=$more;" } else { "\u{1b}_Gq=2,m=$more;" })
+        out.push(data[at..end])
+        out.push("\u{1b}\\")
+        at = end
+    }
+    out.push("\r\n")
+    .Some(out)
+}
+
+priv fn show_image(bytes: [u8]) needs { Sys } { if thumbnail(bytes, term_size()) is .Some(t) { out(t) } }
+
+pub fn show_encoded(data: str) needs { Sys } {
+    if !Ui.features().graphics || data.len() > (MAX_IMAGE + 2) / 3 * 4 { return }
+    let bytes: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec_with(data, .Standard, .Strict)
+    if bytes is .Ok(b) { show_image(b) }
+}
+
+/// Up to four local images that an answer names.
+pub fn show_generated(text: str) needs { Sys } {
+    if !Ui.features().graphics { return }
+    let root = cwd() ?? ""
+    let found: Vec<str> = []
+    let depth: u64 = 0
+    for m in marks_of(text) {
+        let names: Vec<str> = match m {
+            .Link(dest) => { depth += 1; [dest.clone()] }
+            .EndLink => { depth = depth.saturating_sub(1); [] }
+            .Code(t) => if depth == 0 { [t.clone()] } else { [] }
+            .Text(t) => if depth == 0 { [trim_word(w) for w in t.split_whitespace()] } else { [] }
+            _ => []
+        }
+        for n in names {
+            if found.len() == 4 || !one_of((std.path.extension(n) ?? "").lower(), ["png", "jpeg", "jpg", "gif", "webp"]) { continue }
+            if local_file(root, n) is .Some(p) && !found.contains(p) { found.push(p) }
+        }
+    }
+    for p in found {
+        let bytes: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Fs.read_regular_bounded(p, MAX_IMAGE)
+        if bytes is .Ok(b) { show_image(b) }
+    }
+}
+
+// ---- program resume, OSC 7577 ----
+
+/// The terminal's signing token. It never reaches a child process.
+pub fn resume_token() -> Option<str> needs { std.sys.Env } {
+    let t = env("OSC7577_TOKEN")?
+    let raw: [u8] = t
+    if raw.len < 22 || raw.len > 64 { return .None }
+    for b in raw { if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { return .None } }
+    .Some(t)
+}
+
+pub struct Resume {
+    token: Option<str>
+    last: Option<str> = .None
+}
+
+pub fn Resume.new() -> Resume needs { Sys } { Resume { token: if fancy() { resume_token() } else { .None } } }
+
+pub fn Resume.update(mut r: Resume, root: str, id: Option<str>, harness: str) needs { Sys } {
+    let .Some(token) = r.token.clone() else { return }
+    let args: Vec<str> = [std.sys.Process.self_path() ?? "", "chat"]
+    if id is .Some(i) { if i.starts_with("-") { args.push("--resume=$i") } else { args.push("--resume"); args.push(i.clone()) } }
+    args.push("--harness")
+    args.push(harness.clone())
+    if args[0].is_empty() || has_control(root) || args.any({ s => has_control(s) }) { return r.clear() }
+    let fields = "argv=${std.text.join([base64(s) for s in args], ",")}:cwd=${base64(root)}:need=cwd"
+    if opt_eq(r.last, fields) { return }
+    let text = sign(fields, token)
+    if text.len() > 2048 { return r.clear() }
+    out(text)
+    r.last = .Some(fields)
+}
+
+/// Explicit quit only. On hangup keep the recovery hint.
+pub fn Resume.clear(mut r: Resume) needs { Sys } {
+    if r.token is .Some(t) && r.last.is_some() { out(sign("clear=1", t)) }
+    r.last = .None
+}
+
+priv fn sign(fields: str, token: str) -> str needs { Sys } {
+    let body = "pid=${std.sys.Process.pid()}:time=${std.sys.Clock.wall().ns / 1_000_000_000}:$fields"
+    "\u{1b}]7577;$body:mac=${std.enc.hex_str(std.crypto.sha256("$body:$token"))}\u{1b}\\"
+}
+
+test "words lose their punctuation and paths become addresses" {
+    assert trim_word("(notes.md).") == "notes.md"
+    assert trim_word("\"a\",") == "a"
+    assert trim_word("(“hey”).") == "“hey”" && trim_word("→") == "→" && trim_word("'Привет,'") == "Привет"
+    assert trim_word("([\"'") == "" && trim_word("") == ""
+    assert file_uri("/a b/ü") == "file:///a%20b/%C3%BC"
+}

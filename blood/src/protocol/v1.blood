@@ -1,0 +1,2486 @@
+/// Copied from https://github.com/phil65/acp-blood at bf8dd685f505, MIT, see LICENSE in this folder.
+/// ACP v1 types and JSON codecs for the requests lazyagents sends.
+namespace lazyagents.protocol.v1
+
+/// A unique identifier for a conversation session between a client and agent.
+@derive(std.Eq, std.Hash, std.Show, std.Json)
+@std.Json(transparent)
+pub struct SessionId { pub value: str }
+
+pub fn SessionId.new(value: str) -> SessionId { SessionId { value: value.clone() } }
+
+/// Content blocks represent displayable information in the Agent Client Protocol.
+@derive(std.Eq)
+pub enum ContentBlock {
+    /// Text content. May be plain text or formatted with Markdown.
+    Text(TextContent)
+    /// Images for visual context or analysis.
+    Image(ImageContent)
+    /// Audio data for transcription or analysis.
+    Audio(AudioContent)
+    /// References to resources that the agent can access.
+    ResourceLink(ResourceLink)
+    /// Complete resource contents embedded directly in the message.
+    Resource(EmbeddedResource)
+    /// A member this version of the protocol does not name.
+    Other(lazyagents.protocol.wire.Unknown)
+}
+
+pub fn ContentBlock.put_fields(x: ContentBlock, mut out: [u8], mut at: u64, mut first: bool) {
+    match x {
+        .Text(v) => { lazyagents.protocol.wire.field(mut out, mut at, mut first, "type", "text"); TextContent.put_fields(v, mut out, mut at, mut first) }
+        .Image(v) => { lazyagents.protocol.wire.field(mut out, mut at, mut first, "type", "image"); ImageContent.put_fields(v, mut out, mut at, mut first) }
+        .Audio(v) => { lazyagents.protocol.wire.field(mut out, mut at, mut first, "type", "audio"); AudioContent.put_fields(v, mut out, mut at, mut first) }
+        .ResourceLink(v) => { lazyagents.protocol.wire.field(mut out, mut at, mut first, "type", "resource_link"); ResourceLink.put_fields(v, mut out, mut at, mut first) }
+        .Resource(v) => { lazyagents.protocol.wire.field(mut out, mut at, mut first, "type", "resource"); EmbeddedResource.put_fields(v, mut out, mut at, mut first) }
+        .Other(u) => lazyagents.protocol.wire.unknown_fields(mut out, mut at, mut first, u)
+    }
+}
+
+impl std.Json for ContentBlock {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        ContentBlock.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ContentBlock fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ContentBlock fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let found = lazyagents.protocol.wire.tag(raw, "type")?
+        at = end
+        let .Some(tag) = move found else { fail lazyagents.protocol.wire.missing("type") }
+        match tag {
+            "text" => .Text(lazyagents.protocol.wire.decode<TextContent>(raw)?),
+            "image" => .Image(lazyagents.protocol.wire.decode<ImageContent>(raw)?),
+            "audio" => .Audio(lazyagents.protocol.wire.decode<AudioContent>(raw)?),
+            "resource_link" => .ResourceLink(lazyagents.protocol.wire.decode<ResourceLink>(raw)?),
+            "resource" => .Resource(lazyagents.protocol.wire.decode<EmbeddedResource>(raw)?),
+            _ => .Other(lazyagents.protocol.wire.unknown(raw, move tag, [])?),
+        }
+    }
+    fn absent() -> ContentBlock fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("ContentBlock") }
+}
+
+/// Optional annotations for the client. The client can use annotations to inform how objects are used or displayed
+@derive(std.Eq)
+pub struct Annotations {
+    /// Intended recipients for this content, such as the user or assistant.
+    pub audience: Option<Vec<Role>> = .None
+    /// Timestamp indicating when the underlying resource was last modified.
+    pub last_modified: Option<str> = .None
+    /// Relative importance of this content when clients choose what to surface.
+    pub priority: Option<f64> = .None
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn Annotations.put_fields(x: Annotations, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "audience", x.audience)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "lastModified", x.last_modified)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "priority", x.priority)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for Annotations {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        Annotations.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Annotations fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Annotations fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_audience: Option<Vec<Role>> = .None
+        let f_last_modified: Option<str> = .None
+        let f_priority: Option<f64> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "audience") { f_audience = lazyagents.protocol.wire.list_opt<Role>(p.read_raw()?) }
+            else if std.json.key_eq(k, "lastModified") { f_last_modified = lazyagents.protocol.wire.opt<str>(p.read_raw()?) }
+            else if std.json.key_eq(k, "priority") { f_priority = lazyagents.protocol.wire.opt<f64>(p.read_raw()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        at = end
+        Annotations { audience: move f_audience, last_modified: move f_last_modified, priority: move f_priority, meta: move f_meta }
+    }
+    fn absent() -> Annotations fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("Annotations") }
+}
+
+/// The sender or recipient of messages and data in a conversation.
+@derive(std.Eq)
+pub enum Role {
+    /// The assistant side of a conversation.
+    Assistant
+    /// The user side of a conversation.
+    User
+}
+
+pub fn Role.as_str(x: Role) -> view str {
+    match x {
+        .Assistant => "assistant"
+        .User => "user"
+    }
+}
+
+impl std.Json for Role {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, Role.as_str(x))
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Role fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Role fails { std.json.Bad } {
+        let s: str = std.Json.from_json_at(bytes, mut at, 0)?
+        match s {
+            "assistant" => .Assistant,
+            "user" => .User,
+            _ => fail std.json.Bad { at, field: .None, expected: "Role", found: .Str },
+        }
+    }
+    fn absent() -> Role fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("Role") }
+}
+
+/// Text provided to or from an LLM.
+@derive(std.Eq)
+pub struct TextContent {
+    /// Optional annotations that help clients decide how to display or route this content.
+    pub annotations: Option<Annotations> = .None
+    /// Text payload carried by this content block.
+    pub text: str
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn TextContent.put_fields(x: TextContent, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "annotations", x.annotations)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "text", x.text)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for TextContent {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        TextContent.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TextContent fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> TextContent fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_annotations: Option<Annotations> = .None
+        let f_text: Option<str> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "annotations") { f_annotations = lazyagents.protocol.wire.opt<Annotations>(p.read_raw()?) }
+            else if std.json.key_eq(k, "text") { f_text = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_text) = move f_text else { fail lazyagents.protocol.wire.missing("text") }
+        at = end
+        TextContent { annotations: move f_annotations, text: move v_text, meta: move f_meta }
+    }
+    fn absent() -> TextContent fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("TextContent") }
+}
+
+/// An image provided to or from an LLM.
+@derive(std.Eq)
+pub struct ImageContent {
+    /// Optional annotations that help clients decide how to display or route this content.
+    pub annotations: Option<Annotations> = .None
+    /// Base64-encoded media payload.
+    pub data: str
+    /// MIME type describing the encoded media payload.
+    pub mime_type: str
+    /// URI associated with this resource or media payload.
+    pub uri: Option<str> = .None
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn ImageContent.put_fields(x: ImageContent, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "annotations", x.annotations)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "data", x.data)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "mimeType", x.mime_type)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "uri", x.uri)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for ImageContent {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        ImageContent.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ImageContent fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ImageContent fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_annotations: Option<Annotations> = .None
+        let f_data: Option<str> = .None
+        let f_mime_type: Option<str> = .None
+        let f_uri: Option<str> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "annotations") { f_annotations = lazyagents.protocol.wire.opt<Annotations>(p.read_raw()?) }
+            else if std.json.key_eq(k, "data") { f_data = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "mimeType") { f_mime_type = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "uri") { f_uri = lazyagents.protocol.wire.opt<str>(p.read_raw()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_data) = move f_data else { fail lazyagents.protocol.wire.missing("data") }
+        let .Some(v_mime_type) = move f_mime_type else { fail lazyagents.protocol.wire.missing("mimeType") }
+        at = end
+        ImageContent { annotations: move f_annotations, data: move v_data, mime_type: move v_mime_type, uri: move f_uri, meta: move f_meta }
+    }
+    fn absent() -> ImageContent fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("ImageContent") }
+}
+
+/// Audio provided to or from an LLM.
+@derive(std.Eq)
+pub struct AudioContent {
+    /// Optional annotations that help clients decide how to display or route this content.
+    pub annotations: Option<Annotations> = .None
+    /// Base64-encoded media payload.
+    pub data: str
+    /// MIME type describing the encoded media payload.
+    pub mime_type: str
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn AudioContent.put_fields(x: AudioContent, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "annotations", x.annotations)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "data", x.data)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "mimeType", x.mime_type)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for AudioContent {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        AudioContent.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> AudioContent fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> AudioContent fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_annotations: Option<Annotations> = .None
+        let f_data: Option<str> = .None
+        let f_mime_type: Option<str> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "annotations") { f_annotations = lazyagents.protocol.wire.opt<Annotations>(p.read_raw()?) }
+            else if std.json.key_eq(k, "data") { f_data = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "mimeType") { f_mime_type = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_data) = move f_data else { fail lazyagents.protocol.wire.missing("data") }
+        let .Some(v_mime_type) = move f_mime_type else { fail lazyagents.protocol.wire.missing("mimeType") }
+        at = end
+        AudioContent { annotations: move f_annotations, data: move v_data, mime_type: move v_mime_type, meta: move f_meta }
+    }
+    fn absent() -> AudioContent fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("AudioContent") }
+}
+
+/// A resource that the server is capable of reading, included in a prompt or tool call result.
+@derive(std.Eq)
+pub struct ResourceLink {
+    /// Optional annotations that help clients decide how to display or route this content.
+    pub annotations: Option<Annotations> = .None
+    /// Optional human-readable details shown with this protocol object.
+    pub description: Option<str> = .None
+    /// MIME type describing the encoded media payload.
+    pub mime_type: Option<str> = .None
+    /// Human-readable name shown for this protocol object.
+    pub name: str
+    /// Optional size of the linked resource in bytes, if known.
+    pub size: Option<i64> = .None
+    /// Optional display title for end-user UI.
+    pub title: Option<str> = .None
+    /// URI associated with this resource or media payload.
+    pub uri: str
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn ResourceLink.put_fields(x: ResourceLink, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "annotations", x.annotations)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "description", x.description)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "mimeType", x.mime_type)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "name", x.name)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "size", x.size)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "title", x.title)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "uri", x.uri)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for ResourceLink {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        ResourceLink.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ResourceLink fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ResourceLink fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_annotations: Option<Annotations> = .None
+        let f_description: Option<str> = .None
+        let f_mime_type: Option<str> = .None
+        let f_name: Option<str> = .None
+        let f_size: Option<i64> = .None
+        let f_title: Option<str> = .None
+        let f_uri: Option<str> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "annotations") { f_annotations = lazyagents.protocol.wire.opt<Annotations>(p.read_raw()?) }
+            else if std.json.key_eq(k, "description") { f_description = lazyagents.protocol.wire.opt<str>(p.read_raw()?) }
+            else if std.json.key_eq(k, "mimeType") { f_mime_type = lazyagents.protocol.wire.opt<str>(p.read_raw()?) }
+            else if std.json.key_eq(k, "name") { f_name = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "size") { f_size = lazyagents.protocol.wire.opt<i64>(p.read_raw()?) }
+            else if std.json.key_eq(k, "title") { f_title = lazyagents.protocol.wire.opt<str>(p.read_raw()?) }
+            else if std.json.key_eq(k, "uri") { f_uri = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_name) = move f_name else { fail lazyagents.protocol.wire.missing("name") }
+        let .Some(v_uri) = move f_uri else { fail lazyagents.protocol.wire.missing("uri") }
+        at = end
+        ResourceLink { annotations: move f_annotations, description: move f_description, mime_type: move f_mime_type, name: move v_name, size: move f_size, title: move f_title, uri: move v_uri, meta: move f_meta }
+    }
+    fn absent() -> ResourceLink fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("ResourceLink") }
+}
+
+/// Resource content that can be embedded in a message.
+@derive(std.Eq)
+pub enum EmbeddedResourceResource {
+    /// Text resource contents embedded directly in the message.
+    TextResourceContents(TextResourceContents)
+    /// Binary resource contents embedded directly in the message.
+    BlobResourceContents(BlobResourceContents)
+}
+
+impl std.Json for EmbeddedResourceResource {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .TextResourceContents(v) => std.Json.to_json(v, mut out, mut at)
+            .BlobResourceContents(v) => std.Json.to_json(v, mut out, mut at)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> EmbeddedResourceResource fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> EmbeddedResourceResource fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        at = end
+        let as_text_resource_contents: Option<TextResourceContents> = (try { lazyagents.protocol.wire.decode<TextResourceContents>(raw)? }).ok()
+        if move as_text_resource_contents is .Some(v) { return .TextResourceContents(move v) }
+        let as_blob_resource_contents: Option<BlobResourceContents> = (try { lazyagents.protocol.wire.decode<BlobResourceContents>(raw)? }).ok()
+        if move as_blob_resource_contents is .Some(v) { return .BlobResourceContents(move v) }
+        fail std.json.Bad { at: start, field: .None, expected: "EmbeddedResourceResource", found: .Other }
+    }
+    fn absent() -> EmbeddedResourceResource fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("EmbeddedResourceResource") }
+}
+
+/// Text-based resource contents.
+@derive(std.Eq)
+pub struct TextResourceContents {
+    /// MIME type describing the encoded media payload.
+    pub mime_type: Option<str> = .None
+    /// Text payload carried by this content block.
+    pub text: str
+    /// URI associated with this resource or media payload.
+    pub uri: str
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn TextResourceContents.put_fields(x: TextResourceContents, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "mimeType", x.mime_type)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "text", x.text)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "uri", x.uri)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for TextResourceContents {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        TextResourceContents.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TextResourceContents fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> TextResourceContents fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_mime_type: Option<str> = .None
+        let f_text: Option<str> = .None
+        let f_uri: Option<str> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "mimeType") { f_mime_type = lazyagents.protocol.wire.opt<str>(p.read_raw()?) }
+            else if std.json.key_eq(k, "text") { f_text = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "uri") { f_uri = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_text) = move f_text else { fail lazyagents.protocol.wire.missing("text") }
+        let .Some(v_uri) = move f_uri else { fail lazyagents.protocol.wire.missing("uri") }
+        at = end
+        TextResourceContents { mime_type: move f_mime_type, text: move v_text, uri: move v_uri, meta: move f_meta }
+    }
+    fn absent() -> TextResourceContents fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("TextResourceContents") }
+}
+
+/// Binary resource contents.
+@derive(std.Eq)
+pub struct BlobResourceContents {
+    /// Base64-encoded bytes for a binary resource payload.
+    pub blob: str
+    /// MIME type describing the encoded media payload.
+    pub mime_type: Option<str> = .None
+    /// URI associated with this resource or media payload.
+    pub uri: str
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn BlobResourceContents.put_fields(x: BlobResourceContents, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "blob", x.blob)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "mimeType", x.mime_type)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "uri", x.uri)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for BlobResourceContents {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        BlobResourceContents.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> BlobResourceContents fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> BlobResourceContents fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_blob: Option<str> = .None
+        let f_mime_type: Option<str> = .None
+        let f_uri: Option<str> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "blob") { f_blob = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "mimeType") { f_mime_type = lazyagents.protocol.wire.opt<str>(p.read_raw()?) }
+            else if std.json.key_eq(k, "uri") { f_uri = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_blob) = move f_blob else { fail lazyagents.protocol.wire.missing("blob") }
+        let .Some(v_uri) = move f_uri else { fail lazyagents.protocol.wire.missing("uri") }
+        at = end
+        BlobResourceContents { blob: move v_blob, mime_type: move f_mime_type, uri: move v_uri, meta: move f_meta }
+    }
+    fn absent() -> BlobResourceContents fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("BlobResourceContents") }
+}
+
+/// The contents of a resource, embedded into a prompt or tool call result.
+@derive(std.Eq)
+pub struct EmbeddedResource {
+    /// Optional annotations that help clients decide how to display or route this content.
+    pub annotations: Option<Annotations> = .None
+    /// Embedded resource payload, either text or binary data.
+    pub resource: EmbeddedResourceResource
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn EmbeddedResource.put_fields(x: EmbeddedResource, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "annotations", x.annotations)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "resource", x.resource)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for EmbeddedResource {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        EmbeddedResource.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> EmbeddedResource fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> EmbeddedResource fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_annotations: Option<Annotations> = .None
+        let f_resource: Option<EmbeddedResourceResource> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "annotations") { f_annotations = lazyagents.protocol.wire.opt<Annotations>(p.read_raw()?) }
+            else if std.json.key_eq(k, "resource") { f_resource = .Some(p.decode<EmbeddedResourceResource>()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_resource) = move f_resource else { fail lazyagents.protocol.wire.missing("resource") }
+        at = end
+        EmbeddedResource { annotations: move f_annotations, resource: move v_resource, meta: move f_meta }
+    }
+    fn absent() -> EmbeddedResource fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("EmbeddedResource") }
+}
+
+/// An environment variable to set when launching an MCP server.
+@derive(std.Eq)
+pub struct EnvVariable {
+    /// The name of the environment variable.
+    pub name: str
+    /// The value to set for the environment variable.
+    pub value: str
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn EnvVariable.put_fields(x: EnvVariable, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "name", x.name)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "value", x.value)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for EnvVariable {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        EnvVariable.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> EnvVariable fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> EnvVariable fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_name: Option<str> = .None
+        let f_value: Option<str> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "name") { f_name = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "value") { f_value = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_name) = move f_name else { fail lazyagents.protocol.wire.missing("name") }
+        let .Some(v_value) = move f_value else { fail lazyagents.protocol.wire.missing("value") }
+        at = end
+        EnvVariable { name: move v_name, value: move v_value, meta: move f_meta }
+    }
+    fn absent() -> EnvVariable fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("EnvVariable") }
+}
+
+/// **UNSTABLE**
+@derive(std.Eq, std.Hash, std.Show, std.Json)
+@std.Json(transparent)
+pub struct McpServerAcpId { pub value: str }
+
+pub fn McpServerAcpId.new(value: str) -> McpServerAcpId { McpServerAcpId { value: value.clone() } }
+
+/// Protocol version identifier.
+@derive(std.Eq, std.Hash, std.Show, Copy, std.Json)
+@std.Json(transparent)
+pub struct ProtocolVersion { pub value: u16 }
+
+/// Metadata about the implementation of the client or agent. Describes the name and version of an ACP implementation, with an optional title for UI representation.
+@derive(std.Eq)
+pub struct Implementation {
+    /// Intended for programmatic or logical use, but can be used as a display name fallback if title isn't present.
+    pub name: str
+    /// Intended for UI and end-user contexts and optimized to be human-readable and easily understood.
+    pub title: Option<str> = .None
+    /// Version of the implementation. Can be displayed to the user or used for debugging or metrics purposes. (e.g. "1.0.0").
+    pub version: str
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn Implementation.put_fields(x: Implementation, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "name", x.name)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "title", x.title)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "version", x.version)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for Implementation {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        Implementation.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Implementation fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Implementation fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_name: Option<str> = .None
+        let f_title: Option<str> = .None
+        let f_version: Option<str> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "name") { f_name = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "title") { f_title = lazyagents.protocol.wire.opt<str>(p.read_raw()?) }
+            else if std.json.key_eq(k, "version") { f_version = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_name) = move f_name else { fail lazyagents.protocol.wire.missing("name") }
+        let .Some(v_version) = move f_version else { fail lazyagents.protocol.wire.missing("version") }
+        at = end
+        Implementation { name: move v_name, title: move f_title, version: move v_version, meta: move f_meta }
+    }
+    fn absent() -> Implementation fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("Implementation") }
+}
+
+/// Unique identifier for a session configuration option.
+@derive(std.Eq, std.Hash, std.Show, std.Json)
+@std.Json(transparent)
+pub struct SessionConfigId { pub value: str }
+
+pub fn SessionConfigId.new(value: str) -> SessionConfigId { SessionConfigId { value: value.clone() } }
+
+/// Unique identifier for a session configuration option value.
+@derive(std.Eq, std.Hash, std.Show, std.Json)
+@std.Json(transparent)
+pub struct SessionConfigValueId { pub value: str }
+
+pub fn SessionConfigValueId.new(value: str) -> SessionConfigValueId { SessionConfigValueId { value: value.clone() } }
+
+/// Request parameters for the initialize method.
+@derive(std.Eq)
+pub struct InitializeRequest {
+    /// The latest protocol version supported by the client.
+    pub protocol_version: ProtocolVersion
+    /// Capabilities supported by the client.
+    pub client_capabilities: Option<ClientCapabilities> = .None
+    /// Information about the Client name and version sent to the Agent.
+    pub client_info: Option<Implementation> = .None
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn InitializeRequest.put_fields(x: InitializeRequest, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "protocolVersion", x.protocol_version)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "clientCapabilities", x.client_capabilities)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "clientInfo", x.client_info)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for InitializeRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        InitializeRequest.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> InitializeRequest fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> InitializeRequest fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_protocol_version: Option<ProtocolVersion> = .None
+        let f_client_capabilities: Option<ClientCapabilities> = .None
+        let f_client_info: Option<Implementation> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "protocolVersion") { f_protocol_version = .Some(p.decode<ProtocolVersion>()?) }
+            else if std.json.key_eq(k, "clientCapabilities") { f_client_capabilities = lazyagents.protocol.wire.opt<ClientCapabilities>(p.read_raw()?) }
+            else if std.json.key_eq(k, "clientInfo") { f_client_info = lazyagents.protocol.wire.opt<Implementation>(p.read_raw()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_protocol_version) = move f_protocol_version else { fail lazyagents.protocol.wire.missing("protocolVersion") }
+        at = end
+        InitializeRequest { protocol_version: move v_protocol_version, client_capabilities: move f_client_capabilities, client_info: move f_client_info, meta: move f_meta }
+    }
+    fn absent() -> InitializeRequest fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("InitializeRequest") }
+}
+
+/// Capabilities supported by the client.
+@derive(std.Eq)
+pub struct ClientCapabilities {
+    /// File system capabilities supported by the client. Determines which file operations the agent can request.
+    pub fs: Option<FileSystemCapabilities> = .None
+    /// Whether the Client support all `terminal/*` methods.
+    pub terminal: Option<bool> = .None
+    /// Session-related capabilities supported by the client.
+    pub session: Option<ClientSessionCapabilities> = .None
+    /// Whether the client understands exposed subagent sessions.
+    pub subagents: Option<SubagentCapabilities> = .None
+    /// Whether the Client supports `plan_update` and `plan_removed` session updates.
+    pub plan: Option<PlanCapabilities> = .None
+    /// Authentication capabilities supported by the client. Determines which authentication method types the agent may include in its `InitializeResponse`.
+    pub auth: Option<AuthCapabilities> = .None
+    /// Elicitation capabilities supported by the client. Determines which elicitation modes the agent may use.
+    pub elicitation: Option<ElicitationCapabilities> = .None
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn ClientCapabilities.put_fields(x: ClientCapabilities, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "fs", x.fs)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "terminal", x.terminal)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "session", x.session)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "subagents", x.subagents)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "plan", x.plan)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "auth", x.auth)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "elicitation", x.elicitation)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for ClientCapabilities {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        ClientCapabilities.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ClientCapabilities fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ClientCapabilities fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_fs: Option<FileSystemCapabilities> = .None
+        let f_terminal: Option<bool> = .None
+        let f_session: Option<ClientSessionCapabilities> = .None
+        let f_subagents: Option<SubagentCapabilities> = .None
+        let f_plan: Option<PlanCapabilities> = .None
+        let f_auth: Option<AuthCapabilities> = .None
+        let f_elicitation: Option<ElicitationCapabilities> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "fs") { f_fs = lazyagents.protocol.wire.opt<FileSystemCapabilities>(p.read_raw()?) }
+            else if std.json.key_eq(k, "terminal") { f_terminal = lazyagents.protocol.wire.opt<bool>(p.read_raw()?) }
+            else if std.json.key_eq(k, "session") { f_session = lazyagents.protocol.wire.opt<ClientSessionCapabilities>(p.read_raw()?) }
+            else if std.json.key_eq(k, "subagents") { f_subagents = lazyagents.protocol.wire.opt<SubagentCapabilities>(p.read_raw()?) }
+            else if std.json.key_eq(k, "plan") { f_plan = lazyagents.protocol.wire.opt<PlanCapabilities>(p.read_raw()?) }
+            else if std.json.key_eq(k, "auth") { f_auth = lazyagents.protocol.wire.opt<AuthCapabilities>(p.read_raw()?) }
+            else if std.json.key_eq(k, "elicitation") { f_elicitation = lazyagents.protocol.wire.opt<ElicitationCapabilities>(p.read_raw()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        at = end
+        ClientCapabilities { fs: move f_fs, terminal: move f_terminal, session: move f_session, subagents: move f_subagents, plan: move f_plan, auth: move f_auth, elicitation: move f_elicitation, meta: move f_meta }
+    }
+    fn absent() -> ClientCapabilities fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("ClientCapabilities") }
+}
+
+/// File system capabilities that a client may support.
+@derive(std.Eq)
+pub struct FileSystemCapabilities {
+    /// Whether the Client supports `fs/read_text_file` requests.
+    pub read_text_file: Option<bool> = .None
+    /// Whether the Client supports `fs/write_text_file` requests.
+    pub write_text_file: Option<bool> = .None
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn FileSystemCapabilities.put_fields(x: FileSystemCapabilities, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "readTextFile", x.read_text_file)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "writeTextFile", x.write_text_file)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for FileSystemCapabilities {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        FileSystemCapabilities.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> FileSystemCapabilities fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> FileSystemCapabilities fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_read_text_file: Option<bool> = .None
+        let f_write_text_file: Option<bool> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "readTextFile") { f_read_text_file = lazyagents.protocol.wire.opt<bool>(p.read_raw()?) }
+            else if std.json.key_eq(k, "writeTextFile") { f_write_text_file = lazyagents.protocol.wire.opt<bool>(p.read_raw()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        at = end
+        FileSystemCapabilities { read_text_file: move f_read_text_file, write_text_file: move f_write_text_file, meta: move f_meta }
+    }
+    fn absent() -> FileSystemCapabilities fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("FileSystemCapabilities") }
+}
+
+/// Session-related capabilities supported by the client.
+@derive(std.Eq)
+pub struct ClientSessionCapabilities {
+    /// Support for ID-addressed context compaction updates. Omitted or `null` means unsupported. `{}` advertises the complete compaction contract.
+    pub compaction: Option<CompactionCapabilities> = .None
+    /// Config option capabilities supported by the client.
+    pub config_options: Option<SessionConfigOptionsCapabilities> = .None
+    /// Support for live user-facing `notice` session updates.
+    pub notices: Option<NoticeCapabilities> = .None
+    /// **UNSTABLE**
+    pub prompt_suggestions: Option<PromptSuggestionsCapabilities> = .None
+    /// **UNSTABLE**
+    pub cursors: Option<SessionCursorsCapabilities> = .None
+    /// **UNSTABLE**
+    pub token_usage: Option<TokenUsageCapabilities> = .None
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn ClientSessionCapabilities.put_fields(x: ClientSessionCapabilities, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "compaction", x.compaction)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "configOptions", x.config_options)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "notices", x.notices)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "promptSuggestions", x.prompt_suggestions)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "cursors", x.cursors)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "tokenUsage", x.token_usage)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for ClientSessionCapabilities {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        ClientSessionCapabilities.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ClientSessionCapabilities fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ClientSessionCapabilities fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_compaction: Option<CompactionCapabilities> = .None
+        let f_config_options: Option<SessionConfigOptionsCapabilities> = .None
+        let f_notices: Option<NoticeCapabilities> = .None
+        let f_prompt_suggestions: Option<PromptSuggestionsCapabilities> = .None
+        let f_cursors: Option<SessionCursorsCapabilities> = .None
+        let f_token_usage: Option<TokenUsageCapabilities> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "compaction") { f_compaction = lazyagents.protocol.wire.opt<CompactionCapabilities>(p.read_raw()?) }
+            else if std.json.key_eq(k, "configOptions") { f_config_options = lazyagents.protocol.wire.opt<SessionConfigOptionsCapabilities>(p.read_raw()?) }
+            else if std.json.key_eq(k, "notices") { f_notices = lazyagents.protocol.wire.opt<NoticeCapabilities>(p.read_raw()?) }
+            else if std.json.key_eq(k, "promptSuggestions") { f_prompt_suggestions = lazyagents.protocol.wire.opt<PromptSuggestionsCapabilities>(p.read_raw()?) }
+            else if std.json.key_eq(k, "cursors") { f_cursors = lazyagents.protocol.wire.opt<SessionCursorsCapabilities>(p.read_raw()?) }
+            else if std.json.key_eq(k, "tokenUsage") { f_token_usage = lazyagents.protocol.wire.opt<TokenUsageCapabilities>(p.read_raw()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        at = end
+        ClientSessionCapabilities { compaction: move f_compaction, config_options: move f_config_options, notices: move f_notices, prompt_suggestions: move f_prompt_suggestions, cursors: move f_cursors, token_usage: move f_token_usage, meta: move f_meta }
+    }
+    fn absent() -> ClientSessionCapabilities fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("ClientSessionCapabilities") }
+}
+
+/// Client support for ID-addressed context compaction updates.
+@derive(std.Eq)
+pub struct CompactionCapabilities {
+}
+
+pub fn CompactionCapabilities.put_fields(_x: CompactionCapabilities, mut _out: [u8], mut _at: u64, mut _first: bool) {
+}
+
+impl std.Json for CompactionCapabilities {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        CompactionCapabilities.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> CompactionCapabilities fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> CompactionCapabilities fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        p.enter_object()?
+        while p.next_field_key()? is .Some(_) {
+            p.skip_value()?
+        }
+        at = end
+        CompactionCapabilities {  }
+    }
+    fn absent() -> CompactionCapabilities fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("CompactionCapabilities") }
+}
+
+/// Session configuration option capabilities supported by the client.
+@derive(std.Eq)
+pub struct SessionConfigOptionsCapabilities {
+    /// Whether the client supports boolean session configuration options.
+    pub boolean: Option<BooleanConfigOptionCapabilities> = .None
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn SessionConfigOptionsCapabilities.put_fields(x: SessionConfigOptionsCapabilities, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "boolean", x.boolean)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for SessionConfigOptionsCapabilities {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        SessionConfigOptionsCapabilities.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SessionConfigOptionsCapabilities fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> SessionConfigOptionsCapabilities fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_boolean: Option<BooleanConfigOptionCapabilities> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "boolean") { f_boolean = lazyagents.protocol.wire.opt<BooleanConfigOptionCapabilities>(p.read_raw()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        at = end
+        SessionConfigOptionsCapabilities { boolean: move f_boolean, meta: move f_meta }
+    }
+    fn absent() -> SessionConfigOptionsCapabilities fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("SessionConfigOptionsCapabilities") }
+}
+
+/// Capabilities for boolean session configuration options.
+@derive(std.Eq)
+pub struct BooleanConfigOptionCapabilities {
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn BooleanConfigOptionCapabilities.put_fields(x: BooleanConfigOptionCapabilities, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for BooleanConfigOptionCapabilities {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        BooleanConfigOptionCapabilities.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> BooleanConfigOptionCapabilities fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> BooleanConfigOptionCapabilities fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        at = end
+        BooleanConfigOptionCapabilities { meta: move f_meta }
+    }
+    fn absent() -> BooleanConfigOptionCapabilities fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("BooleanConfigOptionCapabilities") }
+}
+
+/// Client support for presenting live notices to the user.
+@derive(std.Eq)
+pub struct NoticeCapabilities {
+}
+
+pub fn NoticeCapabilities.put_fields(_x: NoticeCapabilities, mut _out: [u8], mut _at: u64, mut _first: bool) {
+}
+
+impl std.Json for NoticeCapabilities {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        NoticeCapabilities.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> NoticeCapabilities fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> NoticeCapabilities fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        p.enter_object()?
+        while p.next_field_key()? is .Some(_) {
+            p.skip_value()?
+        }
+        at = end
+        NoticeCapabilities {  }
+    }
+    fn absent() -> NoticeCapabilities fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("NoticeCapabilities") }
+}
+
+/// **UNSTABLE**
+@derive(std.Eq)
+pub struct PromptSuggestionsCapabilities {
+    /// Whether prompt suggestions may include `image` content blocks.
+    pub image: Option<PromptSuggestionsImageCapabilities> = .None
+    /// Whether prompt suggestions may include `audio` content blocks.
+    pub audio: Option<PromptSuggestionsAudioCapabilities> = .None
+    /// Whether prompt suggestions may include `resource` content blocks.
+    pub embedded_context: Option<PromptSuggestionsEmbeddedContextCapabilities> = .None
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn PromptSuggestionsCapabilities.put_fields(x: PromptSuggestionsCapabilities, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "image", x.image)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "audio", x.audio)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "embeddedContext", x.embedded_context)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for PromptSuggestionsCapabilities {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        PromptSuggestionsCapabilities.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> PromptSuggestionsCapabilities fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> PromptSuggestionsCapabilities fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_image: Option<PromptSuggestionsImageCapabilities> = .None
+        let f_audio: Option<PromptSuggestionsAudioCapabilities> = .None
+        let f_embedded_context: Option<PromptSuggestionsEmbeddedContextCapabilities> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "image") { f_image = lazyagents.protocol.wire.opt<PromptSuggestionsImageCapabilities>(p.read_raw()?) }
+            else if std.json.key_eq(k, "audio") { f_audio = lazyagents.protocol.wire.opt<PromptSuggestionsAudioCapabilities>(p.read_raw()?) }
+            else if std.json.key_eq(k, "embeddedContext") { f_embedded_context = lazyagents.protocol.wire.opt<PromptSuggestionsEmbeddedContextCapabilities>(p.read_raw()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        at = end
+        PromptSuggestionsCapabilities { image: move f_image, audio: move f_audio, embedded_context: move f_embedded_context, meta: move f_meta }
+    }
+    fn absent() -> PromptSuggestionsCapabilities fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("PromptSuggestionsCapabilities") }
+}
+
+/// **UNSTABLE**
+@derive(std.Eq)
+pub struct PromptSuggestionsImageCapabilities {
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn PromptSuggestionsImageCapabilities.put_fields(x: PromptSuggestionsImageCapabilities, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for PromptSuggestionsImageCapabilities {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        PromptSuggestionsImageCapabilities.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> PromptSuggestionsImageCapabilities fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> PromptSuggestionsImageCapabilities fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        at = end
+        PromptSuggestionsImageCapabilities { meta: move f_meta }
+    }
+    fn absent() -> PromptSuggestionsImageCapabilities fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("PromptSuggestionsImageCapabilities") }
+}
+
+/// **UNSTABLE**
+@derive(std.Eq)
+pub struct PromptSuggestionsAudioCapabilities {
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn PromptSuggestionsAudioCapabilities.put_fields(x: PromptSuggestionsAudioCapabilities, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for PromptSuggestionsAudioCapabilities {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        PromptSuggestionsAudioCapabilities.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> PromptSuggestionsAudioCapabilities fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> PromptSuggestionsAudioCapabilities fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        at = end
+        PromptSuggestionsAudioCapabilities { meta: move f_meta }
+    }
+    fn absent() -> PromptSuggestionsAudioCapabilities fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("PromptSuggestionsAudioCapabilities") }
+}
+
+/// **UNSTABLE**
+@derive(std.Eq)
+pub struct PromptSuggestionsEmbeddedContextCapabilities {
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn PromptSuggestionsEmbeddedContextCapabilities.put_fields(x: PromptSuggestionsEmbeddedContextCapabilities, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for PromptSuggestionsEmbeddedContextCapabilities {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        PromptSuggestionsEmbeddedContextCapabilities.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> PromptSuggestionsEmbeddedContextCapabilities fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> PromptSuggestionsEmbeddedContextCapabilities fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        at = end
+        PromptSuggestionsEmbeddedContextCapabilities { meta: move f_meta }
+    }
+    fn absent() -> PromptSuggestionsEmbeddedContextCapabilities fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("PromptSuggestionsEmbeddedContextCapabilities") }
+}
+
+/// **UNSTABLE**
+@derive(std.Eq)
+pub struct SessionCursorsCapabilities {
+}
+
+pub fn SessionCursorsCapabilities.put_fields(_x: SessionCursorsCapabilities, mut _out: [u8], mut _at: u64, mut _first: bool) {
+}
+
+impl std.Json for SessionCursorsCapabilities {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        SessionCursorsCapabilities.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SessionCursorsCapabilities fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> SessionCursorsCapabilities fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        p.enter_object()?
+        while p.next_field_key()? is .Some(_) {
+            p.skip_value()?
+        }
+        at = end
+        SessionCursorsCapabilities {  }
+    }
+    fn absent() -> SessionCursorsCapabilities fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("SessionCursorsCapabilities") }
+}
+
+/// **UNSTABLE**
+@derive(std.Eq)
+pub struct TokenUsageCapabilities {
+}
+
+pub fn TokenUsageCapabilities.put_fields(_x: TokenUsageCapabilities, mut _out: [u8], mut _at: u64, mut _first: bool) {
+}
+
+impl std.Json for TokenUsageCapabilities {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        TokenUsageCapabilities.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TokenUsageCapabilities fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> TokenUsageCapabilities fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        p.enter_object()?
+        while p.next_field_key()? is .Some(_) {
+            p.skip_value()?
+        }
+        at = end
+        TokenUsageCapabilities {  }
+    }
+    fn absent() -> TokenUsageCapabilities fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("TokenUsageCapabilities") }
+}
+
+/// Capability marker for exposing reusable child sessions as restricted ACP sessions.
+@derive(std.Eq)
+pub struct SubagentCapabilities {
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn SubagentCapabilities.put_fields(x: SubagentCapabilities, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for SubagentCapabilities {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        SubagentCapabilities.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SubagentCapabilities fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> SubagentCapabilities fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        at = end
+        SubagentCapabilities { meta: move f_meta }
+    }
+    fn absent() -> SubagentCapabilities fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("SubagentCapabilities") }
+}
+
+/// Capabilities for receiving `plan_update` and `plan_removed` session updates.
+@derive(std.Eq)
+pub struct PlanCapabilities {
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn PlanCapabilities.put_fields(x: PlanCapabilities, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for PlanCapabilities {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        PlanCapabilities.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> PlanCapabilities fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> PlanCapabilities fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        at = end
+        PlanCapabilities { meta: move f_meta }
+    }
+    fn absent() -> PlanCapabilities fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("PlanCapabilities") }
+}
+
+/// Authentication capabilities supported by the client.
+@derive(std.Eq)
+pub struct AuthCapabilities {
+    /// Whether the client supports `terminal` authentication methods.
+    pub terminal: Option<bool> = .None
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn AuthCapabilities.put_fields(x: AuthCapabilities, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "terminal", x.terminal)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for AuthCapabilities {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        AuthCapabilities.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> AuthCapabilities fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> AuthCapabilities fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_terminal: Option<bool> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "terminal") { f_terminal = lazyagents.protocol.wire.opt<bool>(p.read_raw()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        at = end
+        AuthCapabilities { terminal: move f_terminal, meta: move f_meta }
+    }
+    fn absent() -> AuthCapabilities fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("AuthCapabilities") }
+}
+
+/// Elicitation capabilities supported by the client.
+@derive(std.Eq)
+pub struct ElicitationCapabilities {
+    /// Whether the client supports form-based elicitation.
+    pub form: Option<ElicitationFormCapabilities> = .None
+    /// Whether the client supports URL-based elicitation.
+    pub url: Option<ElicitationUrlCapabilities> = .None
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn ElicitationCapabilities.put_fields(x: ElicitationCapabilities, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "form", x.form)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "url", x.url)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for ElicitationCapabilities {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        ElicitationCapabilities.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ElicitationCapabilities fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ElicitationCapabilities fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_form: Option<ElicitationFormCapabilities> = .None
+        let f_url: Option<ElicitationUrlCapabilities> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "form") { f_form = lazyagents.protocol.wire.opt<ElicitationFormCapabilities>(p.read_raw()?) }
+            else if std.json.key_eq(k, "url") { f_url = lazyagents.protocol.wire.opt<ElicitationUrlCapabilities>(p.read_raw()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        at = end
+        ElicitationCapabilities { form: move f_form, url: move f_url, meta: move f_meta }
+    }
+    fn absent() -> ElicitationCapabilities fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("ElicitationCapabilities") }
+}
+
+/// Form-based elicitation capabilities.
+@derive(std.Eq)
+pub struct ElicitationFormCapabilities {
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn ElicitationFormCapabilities.put_fields(x: ElicitationFormCapabilities, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for ElicitationFormCapabilities {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        ElicitationFormCapabilities.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ElicitationFormCapabilities fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ElicitationFormCapabilities fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        at = end
+        ElicitationFormCapabilities { meta: move f_meta }
+    }
+    fn absent() -> ElicitationFormCapabilities fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("ElicitationFormCapabilities") }
+}
+
+/// URL-based elicitation capabilities.
+@derive(std.Eq)
+pub struct ElicitationUrlCapabilities {
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn ElicitationUrlCapabilities.put_fields(x: ElicitationUrlCapabilities, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for ElicitationUrlCapabilities {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        ElicitationUrlCapabilities.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ElicitationUrlCapabilities fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ElicitationUrlCapabilities fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        at = end
+        ElicitationUrlCapabilities { meta: move f_meta }
+    }
+    fn absent() -> ElicitationUrlCapabilities fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("ElicitationUrlCapabilities") }
+}
+
+/// Request parameters for creating a new session.
+@derive(std.Eq)
+pub struct NewSessionRequest {
+    /// The working directory for this session. Must be an absolute path.
+    pub cwd: str
+    /// Additional workspace roots for this session. Each path MUST be absolute.
+    pub additional_directories: Vec<str> = Vec.new()
+    /// List of MCP (Model Context Protocol) servers the agent should connect to.
+    pub mcp_servers: Vec<McpServer>
+    /// System-level instructions for the new session.
+    pub system_prompt: Option<SystemPrompt> = .None
+    /// Initial values for the new session's configuration options.
+    pub config_options: Vec<InitialSessionConfigOption> = Vec.new()
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn NewSessionRequest.put_fields(x: NewSessionRequest, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "cwd", x.cwd)
+    if x.additional_directories.len() > 0 { lazyagents.protocol.wire.field(mut out, mut at, mut first, "additionalDirectories", x.additional_directories) }
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "mcpServers", x.mcp_servers)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "systemPrompt", x.system_prompt)
+    if x.config_options.len() > 0 { lazyagents.protocol.wire.field(mut out, mut at, mut first, "configOptions", x.config_options) }
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for NewSessionRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        NewSessionRequest.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> NewSessionRequest fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> NewSessionRequest fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_cwd: Option<str> = .None
+        let f_additional_directories: Vec<str> = Vec.new()
+        let f_mcp_servers: Option<Vec<McpServer>> = .None
+        let f_system_prompt: Option<SystemPrompt> = .None
+        let f_config_options: Vec<InitialSessionConfigOption> = Vec.new()
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "cwd") { f_cwd = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "additionalDirectories") { f_additional_directories = p.decode<Option<Vec<str>>>()? ?? Vec.new() }
+            else if std.json.key_eq(k, "mcpServers") { f_mcp_servers = .Some(p.decode<Vec<McpServer>>()?) }
+            else if std.json.key_eq(k, "systemPrompt") { f_system_prompt = p.decode<Option<SystemPrompt>>()? }
+            else if std.json.key_eq(k, "configOptions") { f_config_options = p.decode<Option<Vec<InitialSessionConfigOption>>>()? ?? Vec.new() }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_cwd) = move f_cwd else { fail lazyagents.protocol.wire.missing("cwd") }
+        let .Some(v_mcp_servers) = move f_mcp_servers else { fail lazyagents.protocol.wire.missing("mcpServers") }
+        at = end
+        NewSessionRequest { cwd: move v_cwd, additional_directories: move f_additional_directories, mcp_servers: move v_mcp_servers, system_prompt: move f_system_prompt, config_options: move f_config_options, meta: move f_meta }
+    }
+    fn absent() -> NewSessionRequest fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("NewSessionRequest") }
+}
+
+/// Configuration for connecting to an MCP (Model Context Protocol) server.
+@derive(std.Eq)
+pub enum McpServer {
+    /// HTTP transport configuration
+    Http(McpServerHttp)
+    /// SSE transport configuration
+    Sse(McpServerSse)
+    /// **UNSTABLE**
+    Acp(McpServerAcp)
+    /// Stdio transport configuration
+    Stdio(McpServerStdio)
+    /// A member this version of the protocol does not name.
+    Other(lazyagents.protocol.wire.Unknown)
+}
+
+pub fn McpServer.put_fields(x: McpServer, mut out: [u8], mut at: u64, mut first: bool) {
+    match x {
+        .Http(v) => { lazyagents.protocol.wire.field(mut out, mut at, mut first, "type", "http"); McpServerHttp.put_fields(v, mut out, mut at, mut first) }
+        .Sse(v) => { lazyagents.protocol.wire.field(mut out, mut at, mut first, "type", "sse"); McpServerSse.put_fields(v, mut out, mut at, mut first) }
+        .Acp(v) => { lazyagents.protocol.wire.field(mut out, mut at, mut first, "type", "acp"); McpServerAcp.put_fields(v, mut out, mut at, mut first) }
+        .Stdio(v) => McpServerStdio.put_fields(v, mut out, mut at, mut first)
+        .Other(u) => lazyagents.protocol.wire.unknown_fields(mut out, mut at, mut first, u)
+    }
+}
+
+impl std.Json for McpServer {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        McpServer.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> McpServer fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> McpServer fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let found = lazyagents.protocol.wire.tag(raw, "type")?
+        at = end
+        let .Some(tag) = move found else { return .Stdio(lazyagents.protocol.wire.decode<McpServerStdio>(raw)?) }
+        match tag {
+            "http" => .Http(lazyagents.protocol.wire.decode<McpServerHttp>(raw)?),
+            "sse" => .Sse(lazyagents.protocol.wire.decode<McpServerSse>(raw)?),
+            "acp" => .Acp(lazyagents.protocol.wire.decode<McpServerAcp>(raw)?),
+            _ => .Other(lazyagents.protocol.wire.unknown(raw, move tag, [])?),
+        }
+    }
+    fn absent() -> McpServer fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("McpServer") }
+}
+
+/// An HTTP header to set when making requests to the MCP server.
+@derive(std.Eq)
+pub struct HttpHeader {
+    /// The name of the HTTP header.
+    pub name: str
+    /// The value to set for the HTTP header.
+    pub value: str
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn HttpHeader.put_fields(x: HttpHeader, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "name", x.name)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "value", x.value)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for HttpHeader {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        HttpHeader.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> HttpHeader fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> HttpHeader fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_name: Option<str> = .None
+        let f_value: Option<str> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "name") { f_name = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "value") { f_value = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_name) = move f_name else { fail lazyagents.protocol.wire.missing("name") }
+        let .Some(v_value) = move f_value else { fail lazyagents.protocol.wire.missing("value") }
+        at = end
+        HttpHeader { name: move v_name, value: move v_value, meta: move f_meta }
+    }
+    fn absent() -> HttpHeader fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("HttpHeader") }
+}
+
+/// HTTP transport configuration for MCP.
+@derive(std.Eq)
+pub struct McpServerHttp {
+    /// Human-readable name identifying this MCP server.
+    pub name: str
+    /// URL to the MCP server.
+    pub url: str
+    /// HTTP headers to set when making requests to the MCP server.
+    pub headers: Vec<HttpHeader>
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn McpServerHttp.put_fields(x: McpServerHttp, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "name", x.name)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "url", x.url)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "headers", x.headers)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for McpServerHttp {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        McpServerHttp.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> McpServerHttp fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> McpServerHttp fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_name: Option<str> = .None
+        let f_url: Option<str> = .None
+        let f_headers: Option<Vec<HttpHeader>> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "name") { f_name = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "url") { f_url = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "headers") { f_headers = .Some(p.decode<Vec<HttpHeader>>()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_name) = move f_name else { fail lazyagents.protocol.wire.missing("name") }
+        let .Some(v_url) = move f_url else { fail lazyagents.protocol.wire.missing("url") }
+        let .Some(v_headers) = move f_headers else { fail lazyagents.protocol.wire.missing("headers") }
+        at = end
+        McpServerHttp { name: move v_name, url: move v_url, headers: move v_headers, meta: move f_meta }
+    }
+    fn absent() -> McpServerHttp fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("McpServerHttp") }
+}
+
+/// SSE transport configuration for MCP.
+@derive(std.Eq)
+pub struct McpServerSse {
+    /// Human-readable name identifying this MCP server.
+    pub name: str
+    /// URL to the MCP server.
+    pub url: str
+    /// HTTP headers to set when making requests to the MCP server.
+    pub headers: Vec<HttpHeader>
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn McpServerSse.put_fields(x: McpServerSse, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "name", x.name)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "url", x.url)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "headers", x.headers)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for McpServerSse {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        McpServerSse.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> McpServerSse fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> McpServerSse fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_name: Option<str> = .None
+        let f_url: Option<str> = .None
+        let f_headers: Option<Vec<HttpHeader>> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "name") { f_name = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "url") { f_url = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "headers") { f_headers = .Some(p.decode<Vec<HttpHeader>>()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_name) = move f_name else { fail lazyagents.protocol.wire.missing("name") }
+        let .Some(v_url) = move f_url else { fail lazyagents.protocol.wire.missing("url") }
+        let .Some(v_headers) = move f_headers else { fail lazyagents.protocol.wire.missing("headers") }
+        at = end
+        McpServerSse { name: move v_name, url: move v_url, headers: move v_headers, meta: move f_meta }
+    }
+    fn absent() -> McpServerSse fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("McpServerSse") }
+}
+
+/// **UNSTABLE**
+@derive(std.Eq)
+pub struct McpServerAcp {
+    /// Human-readable name identifying this MCP server.
+    pub name: str
+    /// Unique identifier for this MCP server, generated by the component providing it.
+    pub server_id: McpServerAcpId
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn McpServerAcp.put_fields(x: McpServerAcp, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "name", x.name)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "serverId", x.server_id)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for McpServerAcp {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        McpServerAcp.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> McpServerAcp fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> McpServerAcp fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_name: Option<str> = .None
+        let f_server_id: Option<McpServerAcpId> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "name") { f_name = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "serverId") { f_server_id = .Some(p.decode<McpServerAcpId>()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_name) = move f_name else { fail lazyagents.protocol.wire.missing("name") }
+        let .Some(v_server_id) = move f_server_id else { fail lazyagents.protocol.wire.missing("serverId") }
+        at = end
+        McpServerAcp { name: move v_name, server_id: move v_server_id, meta: move f_meta }
+    }
+    fn absent() -> McpServerAcp fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("McpServerAcp") }
+}
+
+/// Stdio transport configuration for MCP.
+@derive(std.Eq)
+pub struct McpServerStdio {
+    /// Human-readable name identifying this MCP server.
+    pub name: str
+    /// Absolute path to the MCP server executable.
+    pub command: str
+    /// Command-line arguments to pass to the MCP server.
+    pub args: Vec<str>
+    /// Environment variables to set when launching the MCP server.
+    pub env: Vec<EnvVariable>
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn McpServerStdio.put_fields(x: McpServerStdio, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "name", x.name)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "command", x.command)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "args", x.args)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "env", x.env)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for McpServerStdio {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        McpServerStdio.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> McpServerStdio fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> McpServerStdio fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_name: Option<str> = .None
+        let f_command: Option<str> = .None
+        let f_args: Option<Vec<str>> = .None
+        let f_env: Option<Vec<EnvVariable>> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "name") { f_name = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "command") { f_command = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "args") { f_args = .Some(p.decode<Vec<str>>()?) }
+            else if std.json.key_eq(k, "env") { f_env = .Some(p.decode<Vec<EnvVariable>>()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_name) = move f_name else { fail lazyagents.protocol.wire.missing("name") }
+        let .Some(v_command) = move f_command else { fail lazyagents.protocol.wire.missing("command") }
+        let .Some(v_args) = move f_args else { fail lazyagents.protocol.wire.missing("args") }
+        let .Some(v_env) = move f_env else { fail lazyagents.protocol.wire.missing("env") }
+        at = end
+        McpServerStdio { name: move v_name, command: move v_command, args: move v_args, env: move v_env, meta: move f_meta }
+    }
+    fn absent() -> McpServerStdio fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("McpServerStdio") }
+}
+
+/// Client-provided system-level instructions for a session.
+@derive(std.Eq)
+pub struct SystemPrompt {
+    /// How the Agent combines `content` with its own instructions.
+    pub mode: SystemPromptMode
+    /// The system prompt content.
+    pub content: Vec<ContentBlock>
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn SystemPrompt.put_fields(x: SystemPrompt, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "mode", x.mode)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "content", x.content)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for SystemPrompt {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        SystemPrompt.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SystemPrompt fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> SystemPrompt fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_mode: Option<SystemPromptMode> = .None
+        let f_content: Option<Vec<ContentBlock>> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "mode") { f_mode = .Some(p.decode<SystemPromptMode>()?) }
+            else if std.json.key_eq(k, "content") { f_content = .Some(p.decode<Vec<ContentBlock>>()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_mode) = move f_mode else { fail lazyagents.protocol.wire.missing("mode") }
+        let .Some(v_content) = move f_content else { fail lazyagents.protocol.wire.missing("content") }
+        at = end
+        SystemPrompt { mode: move v_mode, content: move v_content, meta: move f_meta }
+    }
+    fn absent() -> SystemPrompt fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("SystemPrompt") }
+}
+
+/// How the Agent combines a client-provided system prompt with its own instructions.
+@derive(std.Eq)
+pub enum SystemPromptMode {
+    /// Add the content to the Agent's own instructions rather than replacing them.
+    Append
+    /// Replace the Agent's built-in default instructions with the content.
+    Override
+    /// A value this version of the protocol does not name.
+    Unrecognized(str)
+}
+
+pub fn SystemPromptMode.as_str(x: SystemPromptMode) -> view str {
+    match x {
+        .Append => "append"
+        .Override => "override"
+        .Unrecognized(s) => s
+    }
+}
+
+impl std.Json for SystemPromptMode {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, SystemPromptMode.as_str(x))
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SystemPromptMode fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> SystemPromptMode fails { std.json.Bad } {
+        let s: str = std.Json.from_json_at(bytes, mut at, 0)?
+        match s {
+            "append" => .Append,
+            "override" => .Override,
+            _ => .Unrecognized(move s),
+        }
+    }
+    fn absent() -> SystemPromptMode fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("SystemPromptMode") }
+}
+
+/// An initial value for a config option, sent in `configOptions` on a session setup request.
+@derive(std.Eq)
+pub struct InitialSessionConfigOption {
+    /// The ID of the configuration option to set.
+    pub config_id: SessionConfigId
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+    pub kind: InitialSessionConfigOptionKind
+}
+
+pub fn InitialSessionConfigOption.put_fields(x: InitialSessionConfigOption, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "configId", x.config_id)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+    InitialSessionConfigOptionKind.put_fields(x.kind, mut out, mut at, mut first)
+}
+
+impl std.Json for InitialSessionConfigOption {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        InitialSessionConfigOption.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> InitialSessionConfigOption fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> InitialSessionConfigOption fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_config_id: Option<SessionConfigId> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "configId") { f_config_id = .Some(p.decode<SessionConfigId>()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_config_id) = move f_config_id else { fail lazyagents.protocol.wire.missing("configId") }
+        let tail: InitialSessionConfigOptionKind = lazyagents.protocol.wire.decode(raw)?
+        at = end
+        InitialSessionConfigOption { config_id: move v_config_id, meta: move f_meta, kind: move tail }
+    }
+    fn absent() -> InitialSessionConfigOption fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("InitialSessionConfigOption") }
+}
+
+@derive(std.Eq)
+pub enum InitialSessionConfigOptionKind {
+    /// A boolean value (`type: "boolean"`).
+    Boolean(bool)
+    /// A `SessionConfigValueId` string value.
+    ValueId(SessionConfigValueId)
+    /// A member this version of the protocol does not name.
+    Other(lazyagents.protocol.wire.Unknown)
+}
+
+pub fn InitialSessionConfigOptionKind.put_fields(x: InitialSessionConfigOptionKind, mut out: [u8], mut at: u64, mut first: bool) {
+    match x {
+        .Boolean(v) => { lazyagents.protocol.wire.field(mut out, mut at, mut first, "type", "boolean"); lazyagents.protocol.wire.field(mut out, mut at, mut first, "value", v) }
+        .ValueId(v) => lazyagents.protocol.wire.field(mut out, mut at, mut first, "value", v)
+        .Other(u) => lazyagents.protocol.wire.unknown_fields(mut out, mut at, mut first, u)
+    }
+}
+
+impl std.Json for InitialSessionConfigOptionKind {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        InitialSessionConfigOptionKind.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> InitialSessionConfigOptionKind fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> InitialSessionConfigOptionKind fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let found = lazyagents.protocol.wire.tag(raw, "type")?
+        at = end
+        let .Some(tag) = move found else { return .ValueId(std.json.Cursor.new(raw).field("value")?.decode<SessionConfigValueId>()?) }
+        let plain: Option<SessionConfigValueId> = lazyagents.protocol.wire.member(raw, "value")
+        if !(tag == "boolean") && plain is .Some(v) { return .ValueId(v.clone()) }
+        match tag {
+            "boolean" => .Boolean(std.json.Cursor.new(raw).field("value")?.decode<bool>()?),
+            _ => .Other(lazyagents.protocol.wire.unknown(raw, move tag, ["configId", "_meta"])?),
+        }
+    }
+    fn absent() -> InitialSessionConfigOptionKind fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("InitialSessionConfigOptionKind") }
+}
+
+/// Request parameters for loading an existing session.
+@derive(std.Eq)
+pub struct LoadSessionRequest {
+    /// List of MCP servers to connect to for this session.
+    pub mcp_servers: Vec<McpServer>
+    /// The working directory for this session. Must be an absolute path.
+    pub cwd: str
+    /// Additional workspace roots to activate for this session. Each path MUST be absolute.
+    pub additional_directories: Vec<str> = Vec.new()
+    /// The ID of the session to load.
+    pub session_id: SessionId
+    /// System-level instructions for the loaded session.
+    pub system_prompt: Option<SystemPrompt> = .None
+    /// Initial values for the loaded session's configuration options.
+    pub config_options: Vec<InitialSessionConfigOption> = Vec.new()
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn LoadSessionRequest.put_fields(x: LoadSessionRequest, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "mcpServers", x.mcp_servers)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "cwd", x.cwd)
+    if x.additional_directories.len() > 0 { lazyagents.protocol.wire.field(mut out, mut at, mut first, "additionalDirectories", x.additional_directories) }
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "sessionId", x.session_id)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "systemPrompt", x.system_prompt)
+    if x.config_options.len() > 0 { lazyagents.protocol.wire.field(mut out, mut at, mut first, "configOptions", x.config_options) }
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for LoadSessionRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        LoadSessionRequest.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> LoadSessionRequest fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> LoadSessionRequest fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_mcp_servers: Option<Vec<McpServer>> = .None
+        let f_cwd: Option<str> = .None
+        let f_additional_directories: Vec<str> = Vec.new()
+        let f_session_id: Option<SessionId> = .None
+        let f_system_prompt: Option<SystemPrompt> = .None
+        let f_config_options: Vec<InitialSessionConfigOption> = Vec.new()
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "mcpServers") { f_mcp_servers = .Some(p.decode<Vec<McpServer>>()?) }
+            else if std.json.key_eq(k, "cwd") { f_cwd = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "additionalDirectories") { f_additional_directories = p.decode<Option<Vec<str>>>()? ?? Vec.new() }
+            else if std.json.key_eq(k, "sessionId") { f_session_id = .Some(p.decode<SessionId>()?) }
+            else if std.json.key_eq(k, "systemPrompt") { f_system_prompt = p.decode<Option<SystemPrompt>>()? }
+            else if std.json.key_eq(k, "configOptions") { f_config_options = p.decode<Option<Vec<InitialSessionConfigOption>>>()? ?? Vec.new() }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_mcp_servers) = move f_mcp_servers else { fail lazyagents.protocol.wire.missing("mcpServers") }
+        let .Some(v_cwd) = move f_cwd else { fail lazyagents.protocol.wire.missing("cwd") }
+        let .Some(v_session_id) = move f_session_id else { fail lazyagents.protocol.wire.missing("sessionId") }
+        at = end
+        LoadSessionRequest { mcp_servers: move v_mcp_servers, cwd: move v_cwd, additional_directories: move f_additional_directories, session_id: move v_session_id, system_prompt: move f_system_prompt, config_options: move f_config_options, meta: move f_meta }
+    }
+    fn absent() -> LoadSessionRequest fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("LoadSessionRequest") }
+}
+
+/// Request parameters for `session/options`, which returns the config options a session would start with, without creating or resuming it.
+@derive(std.Eq)
+pub struct SessionOptionsRequest {
+    /// The working directory the session would use. Must be an absolute path.
+    pub cwd: str
+    /// Additional workspace roots the session would use alongside `cwd`.
+    pub additional_directories: Vec<str> = Vec.new()
+    /// The ID of an existing session.
+    pub session_id: Option<SessionId> = .None
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn SessionOptionsRequest.put_fields(x: SessionOptionsRequest, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "cwd", x.cwd)
+    if x.additional_directories.len() > 0 { lazyagents.protocol.wire.field(mut out, mut at, mut first, "additionalDirectories", x.additional_directories) }
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "sessionId", x.session_id)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for SessionOptionsRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        SessionOptionsRequest.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SessionOptionsRequest fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> SessionOptionsRequest fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_cwd: Option<str> = .None
+        let f_additional_directories: Vec<str> = Vec.new()
+        let f_session_id: Option<SessionId> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "cwd") { f_cwd = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "additionalDirectories") { f_additional_directories = p.decode<Option<Vec<str>>>()? ?? Vec.new() }
+            else if std.json.key_eq(k, "sessionId") { f_session_id = p.decode<Option<SessionId>>()? }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_cwd) = move f_cwd else { fail lazyagents.protocol.wire.missing("cwd") }
+        at = end
+        SessionOptionsRequest { cwd: move v_cwd, additional_directories: move f_additional_directories, session_id: move f_session_id, meta: move f_meta }
+    }
+    fn absent() -> SessionOptionsRequest fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("SessionOptionsRequest") }
+}
+
+/// Request parameters for resuming an existing session.
+@derive(std.Eq)
+pub struct ResumeSessionRequest {
+    /// The ID of the session to resume.
+    pub session_id: SessionId
+    /// The working directory for this session. Must be an absolute path.
+    pub cwd: str
+    /// Additional workspace roots to activate for this session. Each path MUST be absolute.
+    pub additional_directories: Vec<str> = Vec.new()
+    /// List of MCP servers to connect to for this session.
+    pub mcp_servers: Vec<McpServer> = Vec.new()
+    /// System-level instructions for the resumed session.
+    pub system_prompt: Option<SystemPrompt> = .None
+    /// Initial values for the resumed session's configuration options.
+    pub config_options: Vec<InitialSessionConfigOption> = Vec.new()
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn ResumeSessionRequest.put_fields(x: ResumeSessionRequest, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "sessionId", x.session_id)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "cwd", x.cwd)
+    if x.additional_directories.len() > 0 { lazyagents.protocol.wire.field(mut out, mut at, mut first, "additionalDirectories", x.additional_directories) }
+    if x.mcp_servers.len() > 0 { lazyagents.protocol.wire.field(mut out, mut at, mut first, "mcpServers", x.mcp_servers) }
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "systemPrompt", x.system_prompt)
+    if x.config_options.len() > 0 { lazyagents.protocol.wire.field(mut out, mut at, mut first, "configOptions", x.config_options) }
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for ResumeSessionRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        ResumeSessionRequest.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ResumeSessionRequest fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ResumeSessionRequest fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_session_id: Option<SessionId> = .None
+        let f_cwd: Option<str> = .None
+        let f_additional_directories: Vec<str> = Vec.new()
+        let f_mcp_servers: Vec<McpServer> = Vec.new()
+        let f_system_prompt: Option<SystemPrompt> = .None
+        let f_config_options: Vec<InitialSessionConfigOption> = Vec.new()
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "sessionId") { f_session_id = .Some(p.decode<SessionId>()?) }
+            else if std.json.key_eq(k, "cwd") { f_cwd = .Some(p.decode<str>()?) }
+            else if std.json.key_eq(k, "additionalDirectories") { f_additional_directories = p.decode<Option<Vec<str>>>()? ?? Vec.new() }
+            else if std.json.key_eq(k, "mcpServers") { f_mcp_servers = p.decode<Option<Vec<McpServer>>>()? ?? Vec.new() }
+            else if std.json.key_eq(k, "systemPrompt") { f_system_prompt = p.decode<Option<SystemPrompt>>()? }
+            else if std.json.key_eq(k, "configOptions") { f_config_options = p.decode<Option<Vec<InitialSessionConfigOption>>>()? ?? Vec.new() }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_session_id) = move f_session_id else { fail lazyagents.protocol.wire.missing("sessionId") }
+        let .Some(v_cwd) = move f_cwd else { fail lazyagents.protocol.wire.missing("cwd") }
+        at = end
+        ResumeSessionRequest { session_id: move v_session_id, cwd: move v_cwd, additional_directories: move f_additional_directories, mcp_servers: move f_mcp_servers, system_prompt: move f_system_prompt, config_options: move f_config_options, meta: move f_meta }
+    }
+    fn absent() -> ResumeSessionRequest fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("ResumeSessionRequest") }
+}
+
+/// Request parameters for closing an active session.
+@derive(std.Eq)
+pub struct CloseSessionRequest {
+    /// The ID of the session to close.
+    pub session_id: SessionId
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn CloseSessionRequest.put_fields(x: CloseSessionRequest, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "sessionId", x.session_id)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for CloseSessionRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        CloseSessionRequest.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> CloseSessionRequest fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> CloseSessionRequest fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_session_id: Option<SessionId> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "sessionId") { f_session_id = .Some(p.decode<SessionId>()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_session_id) = move f_session_id else { fail lazyagents.protocol.wire.missing("sessionId") }
+        at = end
+        CloseSessionRequest { session_id: move v_session_id, meta: move f_meta }
+    }
+    fn absent() -> CloseSessionRequest fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("CloseSessionRequest") }
+}
+
+/// Request parameters for setting a session configuration option.
+@derive(std.Eq)
+pub struct SetSessionConfigOptionRequest {
+    /// The ID of the session to set the configuration option for.
+    pub session_id: SessionId
+    /// The ID of the configuration option to set.
+    pub config_id: SessionConfigId
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+    pub kind: SetSessionConfigOptionRequestKind
+}
+
+pub fn SetSessionConfigOptionRequest.put_fields(x: SetSessionConfigOptionRequest, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "sessionId", x.session_id)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "configId", x.config_id)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+    SetSessionConfigOptionRequestKind.put_fields(x.kind, mut out, mut at, mut first)
+}
+
+impl std.Json for SetSessionConfigOptionRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        SetSessionConfigOptionRequest.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SetSessionConfigOptionRequest fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> SetSessionConfigOptionRequest fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_session_id: Option<SessionId> = .None
+        let f_config_id: Option<SessionConfigId> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "sessionId") { f_session_id = .Some(p.decode<SessionId>()?) }
+            else if std.json.key_eq(k, "configId") { f_config_id = .Some(p.decode<SessionConfigId>()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_session_id) = move f_session_id else { fail lazyagents.protocol.wire.missing("sessionId") }
+        let .Some(v_config_id) = move f_config_id else { fail lazyagents.protocol.wire.missing("configId") }
+        let tail: SetSessionConfigOptionRequestKind = lazyagents.protocol.wire.decode(raw)?
+        at = end
+        SetSessionConfigOptionRequest { session_id: move v_session_id, config_id: move v_config_id, meta: move f_meta, kind: move tail }
+    }
+    fn absent() -> SetSessionConfigOptionRequest fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("SetSessionConfigOptionRequest") }
+}
+
+@derive(std.Eq)
+pub enum SetSessionConfigOptionRequestKind {
+    /// A boolean value (`type: "boolean"`).
+    Boolean(bool)
+    /// A `SessionConfigValueId` string value.
+    ValueId(SessionConfigValueId)
+    /// A member this version of the protocol does not name.
+    Other(lazyagents.protocol.wire.Unknown)
+}
+
+pub fn SetSessionConfigOptionRequestKind.put_fields(x: SetSessionConfigOptionRequestKind, mut out: [u8], mut at: u64, mut first: bool) {
+    match x {
+        .Boolean(v) => { lazyagents.protocol.wire.field(mut out, mut at, mut first, "type", "boolean"); lazyagents.protocol.wire.field(mut out, mut at, mut first, "value", v) }
+        .ValueId(v) => lazyagents.protocol.wire.field(mut out, mut at, mut first, "value", v)
+        .Other(u) => lazyagents.protocol.wire.unknown_fields(mut out, mut at, mut first, u)
+    }
+}
+
+impl std.Json for SetSessionConfigOptionRequestKind {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        SetSessionConfigOptionRequestKind.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SetSessionConfigOptionRequestKind fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> SetSessionConfigOptionRequestKind fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let found = lazyagents.protocol.wire.tag(raw, "type")?
+        at = end
+        let .Some(tag) = move found else { return .ValueId(std.json.Cursor.new(raw).field("value")?.decode<SessionConfigValueId>()?) }
+        let plain: Option<SessionConfigValueId> = lazyagents.protocol.wire.member(raw, "value")
+        if !(tag == "boolean") && plain is .Some(v) { return .ValueId(v.clone()) }
+        match tag {
+            "boolean" => .Boolean(std.json.Cursor.new(raw).field("value")?.decode<bool>()?),
+            _ => .Other(lazyagents.protocol.wire.unknown(raw, move tag, ["sessionId", "configId", "_meta"])?),
+        }
+    }
+    fn absent() -> SetSessionConfigOptionRequestKind fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("SetSessionConfigOptionRequestKind") }
+}
+
+/// Request parameters for sending a user prompt to the agent.
+@derive(std.Eq)
+pub struct PromptRequest {
+    /// The ID of the session to send this user message to
+    pub session_id: SessionId
+    /// The blocks of content that compose the user's message.
+    pub prompt: Vec<ContentBlock>
+    /// The _meta property is reserved by ACP to allow clients and agents to attach additional metadata to their interactions. Implementations MUST NOT make assumptions about values at these keys.
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub fn PromptRequest.put_fields(x: PromptRequest, mut out: [u8], mut at: u64, mut first: bool) {
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "sessionId", x.session_id)
+    lazyagents.protocol.wire.field(mut out, mut at, mut first, "prompt", x.prompt)
+    lazyagents.protocol.wire.field_opt(mut out, mut at, mut first, "_meta", x.meta)
+}
+
+impl std.Json for PromptRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let first = true
+        std.json.put(mut out, mut at, "{")
+        PromptRequest.put_fields(x, mut out, mut at, mut first)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> PromptRequest fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> PromptRequest fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value(bytes, mut end)?
+        let raw = bytes[start..end]
+        let p = std.json.Pull.new(raw)
+        let f_session_id: Option<SessionId> = .None
+        let f_prompt: Option<Vec<ContentBlock>> = .None
+        let f_meta: Option<std.json.Value> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(k) {
+            if std.json.key_eq(k, "sessionId") { f_session_id = .Some(p.decode<SessionId>()?) }
+            else if std.json.key_eq(k, "prompt") { f_prompt = .Some(p.decode<Vec<ContentBlock>>()?) }
+            else if std.json.key_eq(k, "_meta") { f_meta = lazyagents.protocol.wire.opt<std.json.Value>(p.read_raw()?) }
+            else { p.skip_value()? }
+        }
+        let .Some(v_session_id) = move f_session_id else { fail lazyagents.protocol.wire.missing("sessionId") }
+        let .Some(v_prompt) = move f_prompt else { fail lazyagents.protocol.wire.missing("prompt") }
+        at = end
+        PromptRequest { session_id: move v_session_id, prompt: move v_prompt, meta: move f_meta }
+    }
+    fn absent() -> PromptRequest fails { std.json.Bad } { fail lazyagents.protocol.wire.missing("PromptRequest") }
+}

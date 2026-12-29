@@ -1,0 +1,158 @@
+/// Copied from https://github.com/phil65/acp-blood at bf8dd685f505, MIT, see LICENSE in this folder.
+/// One end of an ACP connection, without any I/O: bytes in, messages out, and the text to send.
+/// The stdio transport is one JSON-RPC message per line.
+namespace lazyagents.protocol
+
+/// The longest accepted line, in bytes.
+const MAX_LINE: u64 = 268_435_456
+
+const LIMITS: jsonrpc.Options = jsonrpc.Options { max_payload_bytes: MAX_LINE, max_batch_len: 1 }
+
+pub struct Peer {
+    priv input: std.bytes.Bytes
+    /// Everything before this offset of `input` has been read.
+    priv from: u64
+    /// No newline lies between `from` and here.
+    priv scanned: u64
+    /// The line being read is too long; the rest of it is dropped.
+    priv skipping: bool
+    /// Lines waiting to be written to the other side.
+    pub output: std.bytes.Bytes
+    priv next_id: i64
+}
+
+pub fn Peer.new() -> Peer {
+    Peer { input: std.bytes.Bytes.new(), from: 0, scanned: 0, skipping: false, output: std.bytes.Bytes.new(), next_id: 1 }
+}
+
+/// Adds bytes as they came from the other side, cut anywhere.
+pub fn Peer.feed(mut p: Peer, bytes: [u8]) {
+    if p.from == p.input.len() {
+        p.input.clear()
+        p.from = 0
+        p.scanned = 0
+    } else if p.from > 65_536 && p.from > p.input.len() / 2 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(p.input.view_of()[p.from..p.input.len()])
+        p.scanned -= p.from
+        p.from = 0
+        p.input = move rest
+    }
+    p.input.push_bytes(bytes)
+}
+
+/// The next complete message. A line that is no valid message is answered with an error and
+/// skipped, unless it looks like a response: answering those could go on forever.
+pub fn Peer.next(mut p: Peer) -> Option<jsonrpc.Message> {
+    while p.next_line() is .Some(span) {
+        let (from, to) = span
+        let parsed: Result<jsonrpc.Message, jsonrpc.RpcError> = read_message(p.input.view_of()[from..to])
+        match move parsed {
+            .Ok(m) => {
+                if m is .Request(r) && r.id is .Null {
+                    p.reject(.Null, jsonrpc.RpcError.invalid_request_msg("a request ID must not be null"))
+                } else { return .Some(move m) }
+            }
+            .Err(e) => {
+                let id = answer_id(p.input.view_of()[from..to])
+                if move id is .Some(to_id) { p.reject(to_id, e) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn Peer.next_line(mut p: Peer) -> Option<(u64, u64)> {
+    loop {
+        let n = p.input.len()
+        let end = p.scanned
+        while end < n && p.input.view_of()[end] != '\n' { end += 1 }
+        p.scanned = end
+        if end == n {
+            if end - p.from > MAX_LINE {
+                if !p.skipping { p.reject(.Null, jsonrpc.RpcError.invalid_request_msg("the message is too long")) }
+                p.skipping = true
+                p.input.clear()
+                p.from = 0
+                p.scanned = 0
+            }
+            return .None
+        }
+        let from = p.from
+        p.from = end + 1
+        p.scanned = end + 1
+        if p.skipping {
+            p.skipping = false
+            continue
+        }
+        if std.json.skip_ws(p.input.view_of()[from..end], 0) < end - from { return .Some((from, end)) }
+        continue
+    }
+}
+
+fn read_message(line: [u8]) -> Result<jsonrpc.Message, jsonrpc.RpcError> {
+    try { .Ok(jsonrpc.parse_message_bytes_with(line, LIMITS)?) } catch {
+        jsonrpc.Error { kind, message, .. } => .Err(
+            if kind is .ParseError { jsonrpc.RpcError.parse_error() } else { jsonrpc.RpcError.invalid_request_msg(message.clone()) },
+        ),
+    }
+}
+
+/// Who to answer about a broken line, or `.None` for a broken response.
+priv fn answer_id(line: [u8]) -> Option<jsonrpc.Id> {
+    try {
+        let c = std.json.Cursor.new(line)
+        if !(c.kind()? is .Object) { return .Some(.Null) }
+        if c.get_field("method")?.is_none() && (c.get_field("result")?.is_some() || c.get_field("error")?.is_some()) { return .None }
+        if c.get_field("id")? is .Some(id) { .Some(id.decode<jsonrpc.Id>()?) } else { .Some(.Null) }
+    } catch { std.json.Bad { .. } => .Some(.Null) }
+}
+
+/// Queues a request and gives the ID its answer will carry.
+pub fn Peer.request<T: std.Json>(mut p: Peer, method: str, params: T) -> jsonrpc.Id {
+    let id = jsonrpc.Id.int(p.next_id)
+    p.next_id += 1
+    p.line("{\"jsonrpc\":\"2.0\",\"id\":")
+    jsonrpc.encode_id_into(id, mut p.output)
+    p.body(",\"method\":", method, params)
+    id
+}
+
+pub fn Peer.notify<T: std.Json>(mut p: Peer, method: str, params: T) {
+    p.line("{\"jsonrpc\":\"2.0\"")
+    p.body(",\"method\":", method, params)
+}
+
+pub fn Peer.respond<T: std.Json>(mut p: Peer, id: jsonrpc.Id, result: T) {
+    jsonrpc.encode_result_into(id, result, mut p.output)
+    p.output.push_byte('\n')
+}
+
+/// Answers a request with an error.
+pub fn Peer.reject(mut p: Peer, id: jsonrpc.Id, e: jsonrpc.RpcError) {
+    jsonrpc.encode_error_into(id, e, mut p.output)
+    p.output.push_byte('\n')
+}
+
+priv fn Peer.line(mut p: Peer, start: str) { p.output.push_str(start) }
+
+priv fn Peer.body<T: std.Json>(mut p: Peer, key: str, method: str, params: T) {
+    p.body_raw(key, method, .Some(std.json.encode(params)))
+}
+
+priv fn Peer.body_raw(mut p: Peer, key: str, method: str, params: Option<str>) {
+    p.output.push_str(key)
+    std.json.push_str(mut p.output, method)
+    if params is .Some(raw) {
+        p.output.push_str(",\"params\":")
+        p.on_one_line(raw)
+    }
+    p.output.push_str("}\n")
+}
+
+/// JSON text may have line breaks between its tokens.
+priv fn Peer.on_one_line(mut p: Peer, raw: str) {
+    let bytes: [u8] = raw
+    if std.bytes.find_byte(bytes, 0, bytes.len(), '\n') == bytes.len() { p.output.push_str(raw); return }
+    for b in bytes { p.output.push_byte(if b == '\n' { ' ' } else { b }) }
+}

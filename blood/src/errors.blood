@@ -1,0 +1,54 @@
+/// One error type for the whole program. `text` holds the full context chain,
+/// outermost first, and `kind` keeps the few causes that callers act on.
+namespace lazyagents
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Other
+    /// The user cancelled a prompt outside a turn.
+    Cancelled
+    /// Ctrl-C at a prompt or during a turn.
+    Interrupted
+    /// The harness explicitly says that it no longer has the native session.
+    MissingSession
+    Protocol { code: i64, unknown_session: bool }
+    Timeout { ready: bool }
+    StopCancelled
+    StopFailed
+    /// The file, or a directory on its path, does not exist.
+    NotFound
+}
+
+pub struct Error {
+    pub kind: Kind
+    pub text: str
+}
+
+pub fn err(move text: str) -> Error { Error { kind: .Other, text } }
+
+pub fn Error.of(kind: Kind, move text: str) -> Error { Error { kind, text } }
+
+/// Adds context in front and keeps the kind.
+pub fn Error.context(e: Error, what: str) -> Error { Error { kind: e.kind, text: "$what: ${e.text}" } }
+
+pub fn Error.is_protocol(e: Error) -> bool { e.kind is .Protocol { .. } }
+
+pub fn Error.is_stopped(e: Error) -> bool { e.kind is .StopCancelled | .StopFailed }
+
+/// The turn ended because someone cancelled it.
+pub fn Error.is_cancelled(e: Error) -> bool {
+    if e.kind is .Protocol { code, .. } { return code == -32800 }
+    e.kind is .StopCancelled
+}
+
+pub fn io_err(e: std.sys.IoError, what: str) -> Error {
+    let kind: Kind = if e.kind is .NotFound { .NotFound } else { .Other }
+    Error { kind, text: "$what: ${e.kind.message()}" }
+}
+
+pub fn errno_err(e: std.os.Errno, what: str) -> Error { io_err(std.sys.io_of(e.code, ""), what) }
+
+/// Fails with `text` unless `ok`.
+pub fn ensure(ok: bool, text: str) fails { Error } {
+    if !ok { fail err(text.clone()) }
+}

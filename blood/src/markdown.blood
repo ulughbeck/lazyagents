@@ -1,0 +1,256 @@
+/// Markdown for the terminal, streamed block by block.
+namespace lazyagents
+
+/// A flat stream of what the parser finds.
+pub enum Mark {
+    Text(str)
+    Code(str)
+    Strong
+    Emphasis
+    EndStyle
+    Link(str)
+    EndLink
+    Break
+    EndPara
+    Heading
+    EndHeading
+    CodeBlock { info: str, text: str }
+    Item { number: Option<u64>, first: bool, task: Option<bool> }
+    EndItem
+    EndList
+    Rule
+    /// Shown as written.
+    Table(str)
+}
+
+priv fn utf8(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+priv fn inline_marks(mut out: Vec<Mark>, mut sc: md.Inlines, whole: [u8]) {
+    sc.parse(whole) { ev =>
+        match ev {
+            .Text(t) | .Html(t) => out.push(.Text(utf8(t)))
+            .Code(t) => out.push(.Code(utf8(t)))
+            .Autolink { kind, text, .. } => {
+                let t = utf8(text)
+                // A bare address is ordinary text, which gets a terminal link later. The parser reports
+                // it with the same kind as `<address>`, so look for the brackets.
+                if kind is .Uri | .Email && utf8(whole).contains("<$t>") { out.push(.Link(t.clone())); out.push(.Text(t)); out.push(.EndLink) } else { out.push(.Text(t)) }
+            }
+            .Open(tag) => match tag { .Strong => out.push(.Strong), .Em => out.push(.Emphasis), .Del => {} }
+            .Close(tag) => if !(tag is .Del) { out.push(.EndStyle) }
+            .Link { dest, .. } => out.push(.Link(utf8(dest)))
+            .Image { dest, .. } => out.push(.Link(utf8(dest)))
+            .EndLink | .EndImage => out.push(.EndLink)
+            .Break { .. } => out.push(.Break)
+        }
+    }
+}
+
+pub fn marks_of(source: str) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    let counters: Vec<Option<u64>> = []
+    md.parse_events(source, .Gfm) { batch, mut sc =>
+        for i in 0..batch.events.len {
+            match batch.events[i] {
+                .Heading { text, .. } => { out.push(.Heading); inline_marks(mut out, mut sc, text.slice(batch.text)); out.push(.EndHeading) }
+                .Para { text, .. } => { inline_marks(mut out, mut sc, text.slice(batch.text)); out.push(.EndPara) }
+                .Rule => out.push(.Rule)
+                .Code { info, text } => out.push(.CodeBlock { info: utf8(info.slice(batch.text)).trim(), text: utf8(text.slice(batch.text)) })
+                .Raw(text) => out.push(.Text(utf8(text.slice(batch.text))))
+                .Table { .. } => {
+                    let s = batch.sources[i]
+                    let raw: [u8] = source
+                    out.push(.Table(utf8(raw[s.start..std.num.min<u64>(s.end, raw.len)])))
+                }
+                .Item { kind, position, task } => {
+                    let first = position is .First { .. }
+                    if first { counters.push(if kind is .Ordered(start) { .Some(start) } else { .None }) }
+                    let last = counters.len() - 1
+                    let number = counters[last]
+                    if number is .Some(n) { counters[last] = .Some(n + 1) }
+                    out.push(.Item { number, first, task: match task { .None => .None, .Unchecked => .Some(false), .Checked => .Some(true) } })
+                }
+                .EndItem => out.push(.EndItem)
+                .EndList { count, .. } => for _ in 0..count { let _ = try counters.pop(); out.push(.EndList) }
+                .Quote { .. } | .EndQuote { .. } => {}
+            }
+        }
+    }
+    out
+}
+
+/// One line of plain text for menus.
+pub fn md_preview(source: str) -> str {
+    let text = ""
+    for m in marks_of(sanitize(source)) {
+        match m {
+            .Text(t) | .Code(t) => text.push(t)
+            .CodeBlock { text: t, .. } => text.push(t)
+            .Table(t) => for l in text_lines(t) { if !is_table_rule(l) { text.push("${l.replace("|", " ")} ") } }
+            .Break | .EndPara | .EndHeading | .EndItem => text.push(" ")
+            _ => {}
+        }
+    }
+    squeeze(text)
+}
+
+priv fn fresh_line(mut out: str) { if !ends_line(out) { out.push("\n") } }
+
+/// Renders complete blocks. `styled` adds colors and terminal links.
+pub fn md_render(source: str, styled: bool) -> str needs { Sys } {
+    if source.is_empty() { return "" }
+    let clean = sanitize(source)
+    let bold = if styled { "\u{1b}[1m" } else { "" }
+    let italic = if styled { "\u{1b}[3m" } else { "" }
+    let gray = if styled { "\u{1b}[${color(LIGHT_GRAY)}m" } else { "" }
+    let reset = if styled { "\u{1b}[0m" } else { "" }
+    let out = ""
+    let links: Vec<(u64, str)> = []
+    let depth: u64 = 0
+    for m in marks_of(clean) {
+        match m {
+            .Strong | .Heading => out.push(bold)
+            .Emphasis => out.push(italic)
+            .EndStyle => out.push(reset)
+            .EndHeading => { out.push(reset); fresh_line(mut out) }
+            .CodeBlock { info, text } => {
+                out.push(gray)
+                if !info.is_empty() { out.push(sanitize(info)); fresh_line(mut out) }
+                out.push(sanitize(text))
+                out.push(reset)
+                fresh_line(mut out)
+            }
+            .Link(dest) => { links.push((out.len(), sanitize(dest))); out.push("[") }
+            .EndLink => if (try links.pop()).ok() is .Some(l) {
+                out.push("](${l.1})")
+                if styled && links.len() == 0 {
+                    let label = out[l.0..out.len()].clone()
+                    out = out[0..l.0].clone()
+                    out.push(term_link(label, l.1))
+                }
+            }
+            .Item { number, first, task } => {
+                if first { depth += 1 }
+                fresh_line(mut out)
+                out.push("  ".repeat(depth.saturating_sub(1)))
+                out.push(if number is .Some(n) { "$n. " } else { "- " })
+                if task is .Some(done) { out.push(if done { "[x] " } else { "[ ] " }) }
+            }
+            .EndList => { depth = depth.saturating_sub(1); fresh_line(mut out) }
+            .EndItem | .EndPara | .Break => fresh_line(mut out)
+            .Text(t) => out.push(if styled && links.len() == 0 { auto_links(sanitize(t)) } else { sanitize(t) })
+            .Code(t) => out.push("$gray${if styled && links.len() == 0 { term_link(t, t) } else { t.clone() }}$reset")
+            .Rule => { fresh_line(mut out); out.push("------------------------------------\n") }
+            .Table(t) => { fresh_line(mut out); out.push(t); fresh_line(mut out) }
+        }
+    }
+    fresh_line(mut out)
+    out
+}
+
+/// `|---|:--:|`, the line below a table's header.
+priv fn is_table_rule(line: str) -> bool {
+    let l = line.trim()
+    if !l.contains("-") { return false }
+    let raw: [u8] = l
+    for b in raw { if b != '|' && b != ':' && b != '-' && b != ' ' { return false } }
+    true
+}
+
+priv fn columns(line: str) -> u64 {
+    let l = line.trim()
+    if l.starts_with("|") { l = l[1..l.len()].clone() }
+    if l.ends_with("|") && !l.ends_with("\\|") { l = l[0..l.len() - 1].clone() }
+    l.count("|") + 1 - l.count("\\|")
+}
+
+/// Formats complete paragraphs and streams code as its lines arrive.
+pub struct StreamBuffer {
+    table: bool = false
+    block: str = ""
+    line: str = ""
+    /// The marker and length of the open code fence.
+    fence: Option<(u8, u64)> = .None
+    continued: bool = false
+    needs_newline: bool = false
+}
+
+pub fn StreamBuffer.push(mut b: StreamBuffer, chunk: str, term: bool) -> str needs { Sys } {
+    let out = ""
+    for c in chunk.chars() {
+        let u: u32 = c
+        b.needs_newline = u != 10
+        b.line.push_char(c)
+        if u == 10 { b.end_line(mut out, term) }
+        // Code needs no inline Markdown parsing, so long code lines can stream too.
+        if b.fence.is_some() && b.line.len() >= 512 {
+            out.push(sanitize(b.block))
+            out.push(sanitize(b.line))
+            b.block = ""
+            b.line = ""
+            b.continued = true
+        }
+    }
+    out
+}
+
+priv fn StreamBuffer.end_line(mut b: StreamBuffer, mut out: str, term: bool) needs { Sys } {
+    let line = b.line.trim()
+    let raw = std.mem.replace(mut b.line, "")
+    let mark: u8 = if line.is_empty() { 0 } else { line.byte(0) }
+    let count: u64 = 0
+    while count < line.len() && line.byte(count) == mark { count += 1 }
+    let fence_line = !b.continued && (mark == '`' || mark == '~') && count >= 3
+    let continued = b.continued
+    b.continued = false
+    if b.fence is .Some(open) {
+        out.push(sanitize(raw))
+        if fence_line && mark == open.0 && count >= open.1 && count == line.len() { b.fence = .None }
+    } else if fence_line {
+        b.table = false
+        out.push(b.flush_block(term))
+        out.push(sanitize(raw))
+        b.fence = .Some((mark, count))
+    } else if term && b.table && line.contains("|") {
+        out.push(sanitize(raw))
+    } else {
+        b.table = false
+        if term && is_table_rule(line) {
+            let body = b.block.trim_matches("\n")
+            let at = if (try body.rfind("\n")).ok() is .Some(i) { i + 1 } else { 0 }
+            let header = body[at..body.len()].clone()
+            if header.contains("|") && columns(header) == columns(line) {
+                b.block = body[0..at].clone()
+                out.push(b.flush_block(term))
+                out.push(sanitize("$header\n$raw"))
+                b.table = true
+                return
+            }
+        }
+        b.block.push(raw)
+        if !continued && line.is_empty() { out.push(b.flush_block(term)) }
+    }
+}
+
+priv fn StreamBuffer.flush_block(mut b: StreamBuffer, term: bool) -> str needs { Sys } {
+    let text = std.mem.replace(mut b.block, "")
+    if text.is_empty() { return "" }
+    if term { return md_render(text, true) }
+    let t = sanitize(text)
+    fresh_line(mut t)
+    t
+}
+
+pub fn StreamBuffer.finish(mut b: StreamBuffer, term: bool) -> str needs { Sys } {
+    let out = ""
+    if b.table || b.fence.is_some() {
+        out.push(sanitize(b.block))
+        out.push(sanitize(b.line))
+    } else {
+        b.block.push(b.line)
+        out.push(b.flush_block(term))
+    }
+    if b.needs_newline && !ends_line(out) { out.push("\n") }
+    b = StreamBuffer {}
+    out
+}

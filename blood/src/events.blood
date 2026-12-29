@@ -1,0 +1,155 @@
+/// What agents do, as chat shows it and the session log stores it.
+namespace lazyagents
+
+@derive(Copy, Eq)
+pub enum ToolStatus { Pending, InProgress, Paused, Completed, Failed, Cancelled, Other }
+
+pub fn ToolStatus.text(s: ToolStatus) -> str {
+    match s {
+        .Pending => "pending", .InProgress => "in_progress", .Paused => "paused", .Completed => "completed",
+        .Failed => "failed", .Cancelled => "cancelled", .Other => "other",
+    }
+}
+
+pub fn ToolStatus.parse(s: str) -> ToolStatus {
+    match s {
+        "pending" => .Pending, "in_progress" => .InProgress, "paused" => .Paused, "completed" => .Completed,
+        "failed" => .Failed, "cancelled" => .Cancelled, _ => .Other,
+    }
+}
+
+pub fn ToolStatus.is_done(s: Option<ToolStatus>) -> bool { s is .Some(.Completed) | .Some(.Failed) | .Some(.Cancelled) }
+
+pub struct ToolEvent {
+    pub call_id: str
+    pub title: str
+    pub kind: Option<str> = .None
+    pub status: Option<ToolStatus> = .None
+    pub input: Option<std.json.Value> = .None
+    pub output: Option<std.json.Value> = .None
+}
+
+pub struct PermissionOption {
+    pub id: str
+    pub kind: str
+    pub label: str
+}
+
+pub struct PermissionRequest {
+    pub title: str
+    pub tool_call: Option<std.json.Value> = .None
+    pub options: Vec<PermissionOption> = []
+    /// The turn was cancelled, so the request was answered without asking.
+    pub cancelled: bool = false
+}
+
+pub enum Compaction { Completed, Failed { error: Option<str> }, Cancelled }
+
+/// What the session log keeps about a form. The answers are not stored.
+@derive(Copy)
+pub enum FormOutcome {
+    Answered
+    Declined
+    Cancelled
+    /// Declined without asking, because the client cannot show the request.
+    Unsupported
+}
+
+pub enum StreamEvent {
+    Assistant(str)
+    Reasoning(str)
+    Tool(ToolEvent)
+    Permission(PermissionRequest)
+    Decision { title: str, allowed: bool }
+    /// Only read from old session logs.
+    SystemError(str)
+    /// A context compaction that ended. Progress is not stored.
+    Compacted(Compaction)
+    Form { message: str, outcome: FormOutcome }
+}
+
+@derive(Copy)
+pub enum Severity { Info, Warning, Error, Other }
+
+/// A live notice from the agent. Notices are not session history.
+pub struct Notice {
+    pub severity: Severity
+    pub title: str
+    pub description: Option<str> = .None
+}
+
+pub fn info(move title: str) -> Notice { Notice { severity: .Info, title } }
+pub fn warning(move title: str) -> Notice { Notice { severity: .Warning, title } }
+
+pub fn PermissionRequest.to_json(r: PermissionRequest) -> std.json.Value {
+    jobj([
+        ("title", jstr(r.title)),
+        ("tool_call", r.tool_call.clone() ?? .Null),
+        ("options", jlist([jobj([("id", jstr(o.id)), ("kind", jstr(o.kind)), ("label", jstr(o.label))]) for o in r.options])),
+        ("cancelled", jbool(r.cancelled)),
+    ])
+}
+
+pub fn StreamEvent.to_json(e: StreamEvent) -> std.json.Value {
+    let (name, data) = match e {
+        .Assistant(t) => ("assistant", jstr(t))
+        .Reasoning(t) => ("reasoning", jstr(t))
+        .SystemError(t) => ("system_error", jstr(t))
+        .Tool(t) => ("tool", jobj([
+            ("call_id", jstr(t.call_id)), ("title", jstr(t.title)), ("kind", jopt(t.kind)),
+            ("status", if t.status is .Some(s) { jstr(s.text()) } else { .Null }),
+            ("input", t.input.clone() ?? .Null), ("output", t.output.clone() ?? .Null),
+        ]))
+        .Permission(r) => ("permission_request", r.to_json())
+        .Decision { title, allowed } => ("permission_decision", jobj([("title", jstr(title)), ("allowed", jbool(allowed))]))
+        .Compacted(c) => ("compaction", match c {
+            .Completed => jobj([("status", jstr("completed"))])
+            .Cancelled => jobj([("status", jstr("cancelled"))])
+            .Failed(error) => if error is .Some(t) { jobj([("status", jstr("failed")), ("error", jstr(t))]) } else { jobj([("status", jstr("failed"))]) }
+        })
+        .Form { message, outcome } => ("elicitation", jobj([("message", jstr(message)), ("outcome", jstr(match outcome {
+            .Answered => "answered", .Declined => "declined", .Cancelled => "cancelled", .Unsupported => "unsupported",
+        }))]))
+    }
+    jobj([("event", jstr(name)), ("data", move data)])
+}
+
+priv fn some_value(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let x = v.get_view(key)?
+    if x.is_null() { .None } else { .Some(x.to_owned()) }
+}
+
+/// Reads a stored event. `.None` when it is not one.
+pub fn StreamEvent.from_json(v: std.json.Value) -> Option<StreamEvent> {
+    let name = text_at(v, "event")?
+    let d = v.get_view("data")?
+    match name {
+        "assistant" => .Some(.Assistant(d.as_str()?))
+        "reasoning" => .Some(.Reasoning(d.as_str()?))
+        "system_error" => .Some(.SystemError(d.as_str()?))
+        "tool" => .Some(.Tool(ToolEvent {
+            call_id: text_at(d, "call_id")?, title: text_at(d, "title")?, kind: text_at(d, "kind"),
+            status: if text_at(d, "status") is .Some(s) { .Some(ToolStatus.parse(s)) } else { .None },
+            input: some_value(d, "input"), output: some_value(d, "output"),
+        }))
+        "permission_request" => {
+            let options: Vec<PermissionOption> = []
+            for o in elems(d.get_view("options")) { options.push(PermissionOption { id: text_at(o, "id")?, kind: text_at(o, "kind")?, label: text_at(o, "label")? }) }
+            .Some(.Permission(PermissionRequest { title: text_at(d, "title")?, tool_call: some_value(d, "tool_call"), options, cancelled: is_true(d, ["cancelled"]) }))
+        }
+        "permission_decision" => .Some(.Decision { title: text_at(d, "title")?, allowed: is_true(d, ["allowed"]) })
+        "compaction" => match text_at(d, "status")? {
+            "completed" => .Some(.Compacted(.Completed))
+            "cancelled" => .Some(.Compacted(.Cancelled))
+            "failed" => .Some(.Compacted(.Failed(text_at(d, "error"))))
+            _ => .None
+        }
+        "elicitation" => {
+            let outcome: FormOutcome = match text_at(d, "outcome")? {
+                "answered" => .Answered, "declined" => .Declined, "cancelled" => .Cancelled, "unsupported" => .Unsupported, _ => return .None,
+            }
+            .Some(.Form { message: text_at(d, "message")?, outcome })
+        }
+        _ => .None
+    }
+}

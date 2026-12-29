@@ -1,0 +1,102 @@
+/// Copied from https://github.com/phil65/acp-blood at bf8dd685f505, MIT, see LICENSE in this folder.
+/// Helpers for the generated codecs: lenient fields, tagged unions and unknown values.
+namespace lazyagents.protocol.wire
+
+/// A union member the schema does not name, kept whole so it can be stored and sent on.
+@derive(std.Eq)
+pub struct Unknown {
+    /// The discriminator as received, such as `_vendor/thing`.
+    pub tag: str
+    /// The object without its base fields, discriminator included.
+    pub value: std.json.Value
+}
+
+pub fn missing(key: str) -> std.json.Bad {
+    std.json.Bad { at: 0, field: .Some(key.clone()), expected: "a required field", found: .Missing }
+}
+
+/// Decodes all of `raw`, one complete JSON value.
+pub fn decode<T: std.Json>(raw: [u8]) -> T fails { std.json.Bad } {
+    let at: u64 = 0
+    std.Json.from_json_at<T>(raw, mut at, 0)?
+}
+
+/// `null` and anything malformed read as absent.
+pub fn opt<T: std.Json>(raw: [u8]) -> Option<T> {
+    try { decode<Option<T>>(raw)? } catch { std.json.Bad { .. } => .None }
+}
+
+/// The well-formed elements of a list. `null` or a value that is no list gives none.
+pub fn list<T: std.Json>(raw: [u8]) -> Vec<T> {
+    let out: Vec<T> = Vec.new()
+    let c = std.json.Cursor.new(raw)
+    let _ = try {
+        while c.next_elem()? is .Some(e) {
+            let item: Option<T> = opt(e.raw()?)
+            if move item is .Some(v) { out.push(move v) }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    move out
+}
+
+/// [[list]] for an optional field.
+pub fn list_opt<T: std.Json>(raw: [u8]) -> Option<Vec<T>> {
+    if raw.len() == 0 || raw[0] != '[' { return .None }
+    .Some(list<T>(raw))
+}
+
+/// The discriminator `key` of an object, or `.None` when it is missing or `null`.
+pub fn tag(raw: [u8], key: str) -> Option<str> fails { std.json.Bad } {
+    std.json.Cursor.new(raw).opt_str(key)?
+}
+
+priv fn has(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+/// Keeps an unknown member, leaving out the fields its enclosing struct already holds.
+pub fn unknown(raw: [u8], move tag: str, base: [str]) -> Unknown fails { std.json.Bad } {
+    let whole: std.json.Value = decode(raw)?
+    let kept = std.json.object()
+    if whole is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !has(base, keys[i]) { kept.push(keys[i], values[i].clone()) }
+        }
+    }
+    Unknown { tag: move tag, value: kept.finish() }
+}
+
+/// Writes `"key":`, with a comma unless it is the object's first field.
+pub fn key(mut out: [u8], mut at: u64, mut first: bool, name: str) {
+    if !first { std.json.put(mut out, mut at, ",") }
+    first = false
+    std.json.put_str(mut out, mut at, name)
+    std.json.put(mut out, mut at, ":")
+}
+
+pub fn field<T: std.Json>(mut out: [u8], mut at: u64, mut first: bool, name: str, v: T) {
+    key(mut out, mut at, mut first, name)
+    std.Json.to_json(v, mut out, mut at)
+}
+
+pub fn field_opt<T: std.Json>(mut out: [u8], mut at: u64, mut first: bool, name: str, v: Option<T>) {
+    if v is .Some(x) { field(mut out, mut at, mut first, name, x) }
+}
+
+pub fn unknown_fields(mut out: [u8], mut at: u64, mut first: bool, u: Unknown) {
+    if u.value is .Object { keys, values } {
+        for i in 0..keys.len() { field(mut out, mut at, mut first, keys[i], values[i]) }
+    }
+}
+
+/// The field `key` of an object, or `.None` when it is missing, `null` or malformed.
+pub fn at<T: std.Json>(raw: str, key: str) -> Option<T> { member(raw, key) }
+
+/// [[at]] for bytes.
+pub fn member<T: std.Json>(raw: [u8], key: str) -> Option<T> {
+    try {
+        if std.json.Cursor.new(raw).get_field(key)? is .Some(v) { opt<T>(v.raw()?) } else { .None }
+    } catch { std.json.Bad { .. } => .None }
+}

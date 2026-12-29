@@ -1,0 +1,19 @@
+/// Lazyagents, ported from Rust. Turn any folder into a local AI agent.
+Package {
+    name: "lazyagents"
+    version: "0.3.0"
+    entry: "lazyagents.main"
+    src: "src"
+    toolchain: "0.0.26"
+    deps: [
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+    // `std.sys.Tty` drops typed-ahead input when it changes modes, so bind termios here.
+    ffi: Ffi { symbols: ["tcgetattr", "tcsetattr", "cfmakeraw", "confstr"] }
+}

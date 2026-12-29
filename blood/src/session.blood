@@ -1,0 +1,284 @@
+/// Session logs: append-only JSONL files, one per native session.
+namespace lazyagents
+
+/// Longest local session name, in characters.
+const TITLE_CHARS: u64 = 200
+
+@derive(Copy, Eq)
+pub enum Role { User, Assistant, Other }
+
+pub enum Entry {
+    Message { role: Role, content: str }
+    Event(StreamEvent)
+    TurnEnd
+    /// Display-only marker between conversation segments from different harnesses.
+    Segment { name: str }
+    Failure { message: str }
+}
+
+pub struct SessionSummary {
+    pub id: str
+    pub harness: str
+    pub harnesses: Vec<str>
+    pub last_message: str
+    pub last_message_at: Option<str>
+    /// The saved name or the first title supplied by a harness.
+    pub title: Option<str> = .None
+}
+
+/// Whether every word of `query` appears in the name, preview, ID or harness. Case is ignored.
+pub fn SessionSummary.matches(s: SessionSummary, query: str) -> bool {
+    let all = "${s.title.clone() ?? ""}\n${s.last_message}\n${s.id}\n${std.text.join(s.harnesses, " ")}".lower()
+    query.split_whitespace().all { w => all.contains(w.lower()) }
+}
+
+pub fn stamp_now() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.sys.Clock.wall()) }
+
+// ---- writing ----
+
+pub struct SessionLog {
+    pub path: str
+    fd: i32
+}
+
+pub fn SessionLog.write(l: SessionLog, v: std.json.Value) needs { std.os.Libc } fails { Error } { write_raw(l.fd, "${v.encode()}\n")? }
+
+pub fn SessionLog.close(mut l: SessionLog) needs { std.os.Libc } { close_raw(l.fd); l.fd = -1 }
+
+/// Used only when saving the harness selection failed before any turn.
+pub fn SessionLog.discard(mut l: SessionLog) needs { Sys } { l.close(); remove_quiet(l.path) }
+
+/// `handoff` is the turns and bytes sent along from other harnesses.
+pub fn SessionLog.begin_turn(l: SessionLog, handoff: Option<(u64, u64)>, deferred: bool) needs { std.os.Libc } fails { Error } {
+    let v = jobj([("type", jstr("turn_start"))])
+    if deferred { put(mut v, "deferred", jbool(true)) }
+    if handoff is .Some(h) { put(mut v, "handoff", jobj([("turns", jnum(h.0)), ("bytes", jnum(h.1)), ("status", jstr("pending"))])) }
+    l.write(v)?
+}
+
+pub fn SessionLog.end_turn(l: SessionLog, accepted: bool) needs { Sys } fails { Error } {
+    l.write(jobj([("type", jstr("turn_end")), ("accepted", jbool(accepted)), ("created_at", jstr(stamp_now()))]))?
+}
+
+pub fn SessionLog.settings(l: SessionLog, s: ModelSettings) needs { std.os.Libc } fails { Error } {
+    l.write(jobj([("type", jstr("model_settings")), ("settings", s.to_json())]))?
+}
+
+pub fn SessionLog.message(l: SessionLog, role: str, content: str) needs { Sys } fails { Error } {
+    l.write(jobj([("type", jstr("message")), ("role", jstr(role)), ("content", jstr(content)), ("created_at", jstr(stamp_now()))]))?
+}
+
+pub fn SessionLog.failure(l: SessionLog, message: str, detail: str, diagnostics: Vec<str>) needs { Sys } fails { Error } {
+    l.write(jobj([
+        ("type", jstr("error")), ("message", jstr(message)), ("detail", jstr(detail)),
+        ("diagnostics", jstrs(diagnostics)), ("created_at", jstr(stamp_now())),
+    ]))?
+}
+
+pub fn SessionLog.stream(l: SessionLog, e: StreamEvent) needs { Sys } fails { Error } {
+    l.write(jobj([("type", jstr("stream")), ("event", e.to_json()), ("created_at", jstr(stamp_now()))]))?
+}
+
+// ---- reading ----
+
+priv fn decode_entry(v: std.json.Value) -> Option<Entry> fails { Error } {
+    let kind = text_at(v, "type") ?? ""
+    let text = text_at(v, "content") ?? ""
+    match kind {
+        "message" => {
+            let .Some(role) = text_at(v, "role") else { fail err("missing field `role`") }
+            let .Some(content) = text_at(v, "content") else { fail err("missing field `content`") }
+            .Some(.Message { role: if role == "user" { .User } else if role == "assistant" { .Assistant } else { .Other }, content })
+        }
+        "stream" => {
+            let .Some(raw) = v.get_view("event") else { fail err("missing field `event`") }
+            let .Some(e) = StreamEvent.from_json(raw) else { fail err("unknown stream event") }
+            .Some(.Event(e))
+        }
+        "turn_end" => .Some(.TurnEnd)
+        "error" => .Some(.Failure { message: text_at(v, "message") ?? "" })
+        // The original activity records.
+        "reasoning" => .Some(.Event(.Reasoning(text)))
+        "tool_call" | "tool_result" => {
+            let status: Option<ToolStatus> = if text_at(v, "status") is .Some(s) { .Some(ToolStatus.parse(s)) } else { .None }
+            .Some(.Event(.Tool(ToolEvent {
+                call_id: text_at(v, "id") ?? "", title: text_at(v, "title") ?? "Tool call", kind: text_at(v, "kind"), status,
+                input: some_value(v, "input"), output: some_value(v, "output"),
+            })))
+        }
+        "permission_request" => .Some(.Event(.Permission(PermissionRequest {
+            title: text_at(v, "title") ?? "Permission required", tool_call: some_value(v, "toolCall"),
+        })))
+        "permission_decision" => .Some(.Event(.Decision { title: text_at(v, "title") ?? "Permission", allowed: is_true(v, ["allowed"]) }))
+        _ => .None
+    }
+}
+
+/// Every record of a log after its header. An interrupted final write is tolerated.
+pub fn read_entries(path: str, on: (move Entry) -> bool) needs { std.sys.Fs } fails { Error } {
+    let data = read_bytes(path)?
+    let at: u64 = 0
+    let line: u64 = 0
+    while at < data.len() {
+        let end = std.bytes.find_byte(data, at, data.len(), '\n')
+        let raw: [u8] = data[at..end]
+        at = end + 1
+        line += 1
+        let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(raw)
+        let .Ok(v) = parsed else {
+            if end == data.len() { return }
+            fail err("$path contains invalid JSONL at line $line")
+        }
+        if line == 1 { continue }
+        let entry = decode_entry(v) catch { e => fail e.context("could not read $path at line $line") }
+        if move entry is .Some(x) && !on(move x) { return }
+    }
+}
+
+// ---- looking up ----
+
+priv fn title_for(titles: Map<str, str>, id: str) -> Option<str> {
+    if titles.lookup(id) is .Some(t) { return .Some(t) }
+    let rest = cut(id, ":")?
+    titles.lookup(rest.1)
+}
+
+/// Sessions that have at least one message, most recent first.
+pub fn sessions_list(dir: str) -> Vec<SessionSummary> needs { Sys } fails { Error } {
+    let index = Index.load(dir)?
+    let titles = read_titles(dir)
+    let all = index.sessions()
+    for s in mut all { s.title = title_for(titles, s.id) }
+    all.sort_by { a, b =>
+        let by_time = when(b).cmp(when(a))
+        if by_time is .Equal { b.id.cmp(a.id) } else { by_time }
+    }
+    all
+}
+
+priv fn when(s: SessionSummary) -> i64 {
+    let .Some(t) = s.last_message_at else { return std.i64.MIN }
+    (std.time.parse_rfc3339(t) ?? std.time.Timestamp { ns: 0 }).ns
+}
+
+/// Unlike `sessions_list`, this also finds a session that has a log but no message yet.
+pub fn session_find(dir: str, id: str) -> Option<SessionSummary> needs { Sys } fails { Error } {
+    let index = Index.load(dir)?
+    let .Some(s) = index.find(index.resolve(id)?) else { return .None }
+    s.title = title_for(read_titles(dir), s.id)
+    .Some(move s)
+}
+
+pub fn session_title(dir: str, id: str) -> Option<str> needs { std.sys.Fs } { title_for(read_titles(dir), id) }
+
+/// Keeps existing names, including names saved under older native IDs.
+pub fn suggest_title(dir: str, id: str, title: str) needs { Sys } fails { Error } {
+    let name = first_chars(squeeze(sanitize(title)), TITLE_CHARS)
+    if name.is_empty() { return }
+    mkdirs(dir)?
+    // Another chat may be saving a title at the same time.
+    let lock = open_raw("$dir/titles.lock", std.os.O_CREAT | std.os.O_WRONLY, 0o644)?
+    defer unlock_raw(lock)
+    let _ = flock_raw(lock, .Exclusive)?
+    let p = "$dir/titles.json"
+    let store = Titles { version: INDEX_VERSION, titles: Map.new() }
+    if exists(p) && !is_symlink(p) {
+        let read: Result<Titles, std.json.Bad> = try std.json.decode_bytes<Titles>(read_bytes(p)?)
+        match move read {
+            .Ok(t) => store = t.clone()
+            // Keep the damaged store for manual recovery instead of overwriting it.
+            .Err(_) => rename(p, "$dir/titles.damaged.json")?
+        }
+    }
+    if title_for(store.titles, id).is_some() { return }
+    store.titles.insert(id.clone(), name)
+    store.version = INDEX_VERSION
+    replace_file(p, std.json.encode(store), 0o644, true)?
+}
+
+/// Recent prompts, oldest first, for the editor's history.
+pub fn prompt_history(dir: str) -> Vec<str> needs { Sys } fails { Error } {
+    let index = Index.load(dir)?
+    // Newest first while reading. UUID v7 file names sort by creation time.
+    let found: Vec<str> = []
+    let i = index.names.len()
+    while i > 0 && found.len() < HISTORY_LIMIT {
+        i -= 1
+        let .Some(e) = index.logs.get_view(index.names[i]) else { continue }
+        // One extra prompt covers a repeat across two logs, which is dropped below.
+        let wanted = std.num.min<u64>(HISTORY_LIMIT - found.len() + 1, e.prompts.len())
+        let texts = read_prompts("$dir/${index.names[i]}", e.prompts.view_of()[e.prompts.len() - wanted..e.prompts.len()])
+        texts.reverse()
+        for t in move texts {
+            if found.len() > 0 && found[found.len() - 1] == t { continue }
+            if found.len() < HISTORY_LIMIT { found.push(move t) }
+        }
+    }
+    found.reverse()
+    found
+}
+
+/// The whole conversation, with a marker where the harness changed.
+pub fn session_messages(dir: str, id: str) -> Vec<Entry> needs { Sys } fails { Error } {
+    let index = Index.load(dir)?
+    let names = index.segments(index.resolve(id)?)
+    let harnesses = [index.entry(n).harness.clone() for n in names]
+    let mixed = false
+    for i in 1..harnesses.len() { if harnesses[i] != harnesses[i - 1] { mixed = true } }
+    let entries: Vec<Entry> = []
+    let last = ""
+    for n in names {
+        let e = index.entry(n)
+        if mixed && e.harness != last && !e.last_message.is_empty() {
+            entries.push(.Segment { name: e.harness.clone() })
+            last = e.harness.clone()
+        }
+        read_entries("$dir/$n") { move x => entries.push(move x); true }?
+    }
+    entries
+}
+
+const PAGE: u64 = 6000
+
+/// Only conversational text, for MCP. Never raw events, tool I/O, reasoning,
+/// permissions or diagnostics. Gives a page and where the next one starts.
+pub fn transcript(dir: str, id: str, offset: u64) -> (str, Option<u64>) needs { Sys } fails { Error } {
+    let index = Index.load(dir)?
+    let names = index.segments(index.resolve(id)?)
+    ensure(names.len() > 0, "Unknown conversation ID.")?
+    let skip = offset
+    let page = ""
+    let next: Option<u64> = .None
+    let bad = false
+    for n in names {
+        let harness = index.entry(n).harness
+        let streaming = false
+        read_entries("$dir/$n") { move x =>
+            let (role, text, stream) = match x {
+                .Message { role: .User, content } => ("user", content.clone(), false)
+                .Message { role: .Assistant, content } => ("assistant", content.clone(), false)
+                .Event(.Assistant(t)) => ("assistant", t.clone(), true)
+                _ => ("", "", false)
+            }
+            if role.is_empty() { streaming = false } else {
+                let label = if stream && streaming { "" } else { "\n[$role / $harness] " }
+                streaming = stream
+                for part in [label, text] {
+                    if next.is_some() || bad { continue }
+                    if skip >= part.len() { skip -= part.len(); continue }
+                    if !part.is_char_boundary(skip) { bad = true; continue }
+                    let rest = part[skip..part.len()].clone()
+                    skip = 0
+                    let n = rest.floor_char_boundary(PAGE - page.len())
+                    page.push(rest[0..n])
+                    if n < rest.len() { next = .Some(offset + page.len()) }
+                }
+            }
+            next.is_none() && !bad
+        }?
+        ensure(!bad, "Invalid page offset.")?
+        if next.is_some() { return (page, next) }
+    }
+    ensure(skip == 0, "Offset is beyond the conversation.")?
+    (page, .None)
+}

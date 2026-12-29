@@ -1,0 +1,24 @@
+/// Some adapters execute MCP calls without an ACP permission request. For those adapters only,
+/// bring sensitive calls back to the active chat's UI. Each connection authorizes one operation.
+/// Nothing listens on the network.
+namespace lazyagents
+
+const MAX_APPROVAL: u64 = 128 * 1024
+
+/// Asks the chat that started this server.
+pub fn approval_check(socket: str, name: str, args: std.json.Value) needs { Sys } fails { Error } {
+    let request = jobj([("name", jstr(name)), ("args", args.clone())]).encode()
+    ensure(request.len() <= MAX_APPROVAL, "Approval request too large.")?
+    let answer: u8 = 0
+    let opened: Result<i32, std.sys.IoError> = try { std.os.into_raw(std.sys.Unix.connect(socket)?) }
+    if opened is .Ok(fd) {
+        let sent: Result<(), Error> = try write_raw(fd, request)
+        let f = std.os.from_raw(fd)
+        let _ = try std.os.shutdown_write(f)
+        let _ = std.os.into_raw(move f)
+        let got = std.bytes.Bytes.new()
+        if sent.is_ok() && (read_raw(fd, mut got) ?? 0) > 0 { answer = got.view_of()[0] }
+        close_raw(fd)
+    }
+    ensure(answer == 1, "Permission denied or unavailable. Do not retry or use another tool to bypass it.")?
+}

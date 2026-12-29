@@ -1,0 +1,103 @@
+/// A conversation spans native sessions of several harnesses. Its first log is also its advisory
+/// lock: index rebuilds never replace it and new segments cannot change its identity.
+namespace lazyagents
+
+pub struct Conversation {
+    pub id: str
+    legacy: Option<str>
+    /// The lock on the first log, or -1 before one exists.
+    lock: i32
+    segment: u64
+}
+
+/// What a harness missed, and how to continue its native session.
+pub struct Continuation {
+    pub native: Option<str> = .None
+    pub instruction_hash: Option<str> = .None
+    pub settings: Option<ModelSettings> = .None
+    /// Logs to hand over, with their harness.
+    pub missed: Vec<(str, str)> = []
+    pub turns: u64 = 0
+    pub stale: bool = false
+}
+
+pub fn Conversation.new() -> Conversation needs { Sys } { Conversation { id: uuid7(), legacy: .None, lock: -1, segment: 0 } }
+
+pub fn Conversation.open(dir: str, id: str) -> Conversation needs { Sys } fails { Error } {
+    let index = Index.load(dir)?
+    let logs = index.segments(id)
+    ensure(logs.len() > 0, "conversation no longer exists")?
+    let first = index.entry(logs[0])
+    // Older local IDs have a harness prefix. Use the original UUID for terminal restore only when
+    // it resolves to this exact conversation.
+    let legacy: Option<str> = .None
+    if first.legacy && (try std.Uuid.parse(first.native)).is_ok() && (try index.resolve(first.native)).ok() == .Some(id.clone()) { legacy = .Some(first.native.clone()) }
+    let lock = open_raw("$dir/${logs[0]}", std.os.O_RDONLY, 0)?
+    if !flock_raw(lock, .ExclusiveNonBlocking)? {
+        close_raw(lock)
+        fail err("conversation is open in another terminal")
+    }
+    // A previous writer may have closed between lookup and locking.
+    let again = Index.load(dir)?
+    let now = again.segments(id)
+    if now.len() == 0 { unlock_raw(lock); fail err("conversation no longer exists") }
+    Conversation { id: id.clone(), legacy, lock, segment: again.entry(now[now.len() - 1]).segment }
+}
+
+/// Releases the lock as soon as the conversation closes.
+pub fn Conversation.close(mut c: Conversation) needs { std.os.Libc } { unlock_raw(c.lock); c.lock = -1 }
+
+pub fn Conversation.has_log(c: Conversation) -> bool { c.lock >= 0 }
+pub fn Conversation.resume_id(c: Conversation) -> str { c.legacy.clone() ?? c.id.clone() }
+
+/// A segment belongs to exactly one native session. Its last confirmed turn is a boundary: only
+/// segments after it need to be handed over.
+pub fn Conversation.plan(c: Conversation, dir: str, target: str, fresh: bool) -> Continuation needs { Sys } fails { Error } {
+    let plan = Continuation {}
+    if !c.has_log() { return plan }
+    let index = Index.load(dir)?
+    let names = index.segments(c.id)
+    let boundary: u64 = 0
+    for i in 0..names.len() {
+        let e = index.entry(names[i])
+        if e.harness == target {
+            if e.settings is .Some(s) { plan.settings = read_settings(s) }
+            if e.uncertain { plan.stale = true; plan.native = .None }
+            else if !e.deferred && (e.turns > 0 || e.legacy) {
+                plan.native = .Some(e.native.clone())
+                plan.instruction_hash = e.instruction_hash.clone()
+                plan.stale = false
+                boundary = i + 1
+            }
+        } else if e.compacted && plan.native.is_some() { plan.native = .None; plan.stale = true }
+    }
+    if fresh { plan.native = .None }
+    if plan.native.is_none() { boundary = 0 }
+    for i in boundary..names.len() {
+        let e = index.entry(names[i])
+        if !e.last_message.is_empty() || e.turns > 0 {
+            plan.missed.push(("$dir/${names[i]}", e.harness.clone()))
+            plan.turns += std.num.max<u64>(e.turns, 1)
+        }
+    }
+    plan
+}
+
+pub fn Conversation.create_log(mut c: Conversation, dir: str, config: AgentConfig, native: str, hash: Option<str>) -> SessionLog needs { Sys } fails { Error } {
+    mkdirs(dir)?
+    let id = uuid7()
+    let path = "$dir/$id.jsonl"
+    let fd = open_raw(path, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 0o644) catch { e => fail e.context("could not create $path") }
+    let log = SessionLog { path, fd }
+    let segment = c.segment + 1
+    log.write(jobj([
+        ("type", jstr("session")), ("id", jstr(id)), ("conversation_id", jstr(c.id)), ("segment", jnum(segment)), ("acp_session_id", jstr(native)),
+        ("harness", jstr(config.harness)), ("created_at", jstr(stamp_now())), ("agent", jstr(config.name)), ("instruction_hash", jopt(hash)),
+    ]))?
+    if !c.has_log() {
+        c.lock = open_raw(log.path, std.os.O_RDONLY, 0)?
+        let _ = flock_raw(c.lock, .ExclusiveNonBlocking)?
+    }
+    c.segment = segment
+    log
+}
