@@ -55,13 +55,15 @@ struct ChatArgs {
 fn main() {
     let token = terminal::resume::take_token();
     let cli = Cli::parse();
-    // Each MCP child serves a single stdio client. Avoid a worker per CPU.
+    // Each MCP child serves a single stdio client. Chat runs on the main thread and needs one
+    // worker, which keeps reading adapter output while a prompt blocks. Avoid a worker per CPU.
     let mut runtime = if matches!(cli.command, Some(Command::Mcp { .. })) {
         tokio::runtime::Builder::new_current_thread()
     } else {
         tokio::runtime::Builder::new_multi_thread()
     };
     if let Err(error) = runtime
+        .worker_threads(1)
         .enable_all()
         .build()
         .map_err(anyhow::Error::from)

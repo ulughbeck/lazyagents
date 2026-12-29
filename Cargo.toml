@@ -1,6 +1,6 @@
 [package]
 name = "lazyagents"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Turn any folder into a local AI agent. Describe its role, choose harness, and start chatting."
 license = "MIT"
@@ -37,3 +37,10 @@ serde-saphyr = { version = "3.1.0", default-features = false, features = ["deser
 
 [dev-dependencies]
 vt100 = "0.16"
+
+[profile.release]
+# One small program: build slower to ship a binary about 40% smaller. Panics keep unwinding, because
+# dropping values restores the terminal and stops the adapter's processes.
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

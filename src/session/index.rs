@@ -6,6 +6,7 @@
 //!
 //! Local session names are not derivable from the logs. They live in their own small store.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File, Metadata};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -102,8 +103,14 @@ struct Event<'a> {
 }
 
 /// A field counts only when it is a string. Other shapes belong to records the index ignores.
-fn text(raw: Option<&RawValue>) -> Option<String> {
-    serde_json::from_str(raw?.get()).ok()
+///
+/// Borrows unless the string has escapes, because a scan calls this for every streamed chunk.
+fn text(raw: Option<&RawValue>) -> Option<Cow<'_, str>> {
+    let raw = raw?.get();
+    match raw.strip_prefix('"')?.strip_suffix('"')? {
+        plain if !plain.contains('\\') => Some(Cow::Borrowed(plain)),
+        _ => serde_json::from_str(raw).ok().map(Cow::Owned),
+    }
 }
 
 impl Index {
@@ -263,7 +270,8 @@ impl LogEntry {
             && self.inode == metadata.ino()
     }
 
-    fn apply(&mut self, record: &Record, offset: u64) {
+    /// `date` receives the time of the last message as written. Only the final one is parsed.
+    fn apply(&mut self, record: &Record, offset: u64, date: &mut Option<String>) {
         let kind = text(record.kind);
         let mut assistant = false;
         let content = match kind.as_deref() {
@@ -324,7 +332,9 @@ impl LogEntry {
             }
             let remaining = PREVIEW_CHARS.saturating_sub(self.last_message.chars().count());
             self.last_message.extend(content.chars().take(remaining));
-            self.last_message_at = text(record.created_at).and_then(|date| date.parse().ok());
+            let date = date.get_or_insert_default();
+            date.clear();
+            date.push_str(&text(record.created_at).unwrap_or_default());
         }
         self.assistant_open = assistant;
     }
@@ -354,8 +364,9 @@ fn scan(path: &Path, mut entry: LogEntry, metadata: &Metadata) -> Result<LogEntr
             file.seek(SeekFrom::Start(0))?;
         }
     }
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut line = Vec::new();
+    let mut date = None;
     let mut warned = false;
     loop {
         line.clear();
@@ -369,22 +380,20 @@ fn scan(path: &Path, mut entry: LogEntry, metadata: &Metadata) -> Result<LogEntr
         let problem = match serde_json::from_slice::<Record>(&line) {
             Ok(record) => {
                 if offset == 0 {
-                    entry.harness = text(record.harness).unwrap_or_default();
-                    entry.instruction_hash = text(record.instruction_hash);
-                    entry.native = text(record.acp_session_id).unwrap_or_default();
+                    entry.harness = text(record.harness).unwrap_or_default().into_owned();
+                    entry.instruction_hash = text(record.instruction_hash).map(Cow::into_owned);
+                    entry.native = text(record.acp_session_id).unwrap_or_default().into_owned();
                     entry.segment = record.segment.unwrap_or_default();
                     entry.legacy = record.conversation_id.is_none();
                     if !entry.native.is_empty() {
-                        entry.id = Some(text(record.conversation_id).unwrap_or_else(|| {
-                            if entry.harness.is_empty() {
-                                entry.native.clone()
-                            } else {
-                                format!("{}:{}", entry.harness, entry.native)
-                            }
-                        }));
+                        entry.id = Some(match text(record.conversation_id) {
+                            Some(id) => id.into_owned(),
+                            None if entry.harness.is_empty() => entry.native.clone(),
+                            None => format!("{}:{}", entry.harness, entry.native),
+                        });
                     }
                 }
-                entry.apply(&record, offset);
+                entry.apply(&record, offset, &mut date);
                 (offset == 0 && entry.id.is_none()).then_some("session header has no ACP ID")
             }
             Err(_) if line.iter().all(u8::is_ascii_whitespace) => None,
@@ -399,6 +408,9 @@ fn scan(path: &Path, mut entry: LogEntry, metadata: &Metadata) -> Result<LogEntr
                 path.display()
             );
         }
+    }
+    if let Some(date) = date {
+        entry.last_message_at = date.parse().ok();
     }
     entry.size = metadata.len();
     entry.mtime = metadata.mtime();
@@ -440,7 +452,7 @@ pub(super) fn read_prompts(path: &Path, offsets: &[u64]) -> Vec<String> {
         if text(record.kind).as_deref() == Some("message")
             && text(record.role).as_deref() == Some("user")
         {
-            prompts.extend(text(record.content));
+            prompts.extend(text(record.content).map(Cow::into_owned));
         }
     }
     prompts
